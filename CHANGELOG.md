@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 2.7.0
 
 ### Added
 
@@ -21,6 +21,8 @@ All notable changes are documented here.
 
 ### Changed
 
+- Tool errors now say how to fix the call. `Provide uuid or path` names the node as the target (`componentUuid` and `componentType` only pick a component on it). Wrong keys get a hint: `maxWidth` on `cocos_capture_node` points to `maxBytes`, `match` on `cocos_find_node` to `name` or `nameContains`, `componentType` on `cocos_set_property` to `componentUuid`; `cocos_storage` lists the valid `area` values. `cocos_set_property` says accessors and setters go through `cocos_call_method`, the `cocos_wait_for_property` `timeoutMs` error and description state the 30000 ms limit, and `SCENE_NOT_READY` suggests waiting and retrying.
+- The lockfile updates `hono`, `@hono/node-server`, and `cross-spawn` to patched versions.
 - A web tool call that the page never answers now fails after 45 s with `EVALUATE_TIMEOUT` instead of hanging. The error says whether the page main thread is blocked (debugger pause, busy loop) or responsive (hidden or throttled tab), and the server logs the same line to stderr.
 
 ## 2.6.0
