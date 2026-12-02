@@ -463,7 +463,7 @@ export function inspectCocos(request: BridgeRequest): unknown {
   // ponytail: 2.x supports the read-only core only; add an action here once its 2.x mapping is verified against a 2.x fixture.
   if (is2 && !['runtimeInfo', 'runtimeDiagnostics', 'sceneTree', 'findNode', 'getNode', 'getNodeBounds', 'nodeInputPoint', 'selectEditBox', 'getComponents', 'getProperties', 'highlightNode', 'pause', 'resume', 'stepFrame', 'showStats', 'setNodeActive', 'setTransform', 'snapshotSubtree', 'timeScale', 'setProperty', 'callMethod', 'pickAt', 'selection', 'semanticSnapshot', 'explainClick', 'listenerReport', 'eventTrace', 'frameProfile', 'animationReport', 'dynamicAtlas', 'assetReport', 'explainVisibility', 'explainLayout'].includes(request.action)) throw new Error(`Unsupported on Cocos 2.x: ${request.action}`);
   const scene = cc.director?.getScene?.();
-  if (!scene) throw new Error(`Active Cocos scene not found (${cc.director ? 'director has no scene yet' : 'no director'}); the game may still be booting or loading a scene, retry shortly`);
+  if (!scene) throw new Error(`Active Cocos scene not found (${cc.director ? 'director has no scene yet' : 'no director'}); the game may still be booting or loading a scene, retry shortly: cocos_wait_for_property keeps polling until the scene and node exist, or repeat cocos_find_node`);
 
   const sensitiveParts = ['token', 'cookie', 'authorization', 'password', 'secret', 'credential', 'storage', 'jwt', 'apikey', 'privatekey', 'accesskey', 'signingkey', 'authheader'];
   const isSensitiveKey = (key: string): boolean => {
@@ -1457,13 +1457,13 @@ export function inspectCocos(request: BridgeRequest): unknown {
   }
 
   if (request.action === 'setProperty') {
-    if (request.key.startsWith('_') || isSensitiveKey(request.key)) invalidMutation('property key is not writable');
+    if (request.key.startsWith('_') || isSensitiveKey(request.key)) invalidMutation('property key is not writable: _private and secret-like keys are refused');
     const node = findByUuid(request.uuid);
     const component = componentByUuid(node, request.componentUuid);
     let owner: any = component;
     let descriptor: PropertyDescriptor | undefined;
     for (let depth = 0; owner && depth < 20 && !descriptor; depth++, owner = Object.getPrototypeOf(owner)) descriptor = Object.getOwnPropertyDescriptor(owner, request.key);
-    if (!descriptor || !('value' in descriptor)) invalidMutation('property is not a data property (accessor or missing); only plain data properties are writable');
+    if (!descriptor || !('value' in descriptor)) invalidMutation('property is not a data property (accessor or missing); only plain data properties are writable; call a setter or accessor through cocos_call_method');
     const current = (descriptor as PropertyDescriptor & { value: any }).value;
     const keys = current && typeof current === 'object'
       ? 'width' in current && 'height' in current ? ['width', 'height'] : 'r' in current && 'g' in current && 'b' in current ? ['r', 'g', 'b', 'a'] : ['x', 'y', ...('z' in current ? ['z'] : []), ...('w' in current ? ['w'] : [])]

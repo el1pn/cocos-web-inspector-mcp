@@ -298,7 +298,7 @@ test('bridge errors name stale ids, component candidates, method owners, and sce
   assert.match(message({ action: 'getProperties', uuid: 'child-1', componentType: 'StatsComponent' }), /^Ambiguous component type StatsComponent; pass componentUuid: component-stats, component-stats-2/);
   const getScene = cc.director.getScene;
   cc.director.getScene = () => null;
-  assert.match(message({ action: 'sceneTree' }), /^Active Cocos scene not found \(director has no scene yet\); .*retry shortly/);
+  assert.match(message({ action: 'sceneTree' }), /^Active Cocos scene not found \(director has no scene yet\); .*retry shortly: cocos_wait_for_property.*cocos_find_node/);
   delete cc.director;
   assert.match(message({ action: 'sceneTree' }), /^Active Cocos scene not found \(no director\)/);
   cc.director = { getScene };
@@ -899,7 +899,7 @@ test('MCP forgives guessed keys, loose equals, and Comp ids, and explains the re
       return request.action === 'getProperties' ? { properties: { state: property } } : { matches: [] };
     },
   };
-  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowBrowserData: true, allowMethodCall: true });
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowBrowserData: true, allowMethodCall: true, allowRuntimeMutation: true });
   const client = new Client({ name: 'self-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const call = async (name: string, arguments_: Record<string, unknown>) => client.callTool({ name, arguments: arguments_ }) as Promise<any>;
@@ -941,6 +941,17 @@ test('MCP forgives guessed keys, loose equals, and Comp ids, and explains the re
     assert.match(text(await call('cocos_get_properties', { uuid: 'n', keys: ['a'] })), /keys: not supported/);
     assert.match(text(await call('cocos_call_method', { uuid: 'n', method: 'm', componentType: 'cc.Label' })), /componentType: only componentUuid is accepted/);
     assert.match(text(await call('cocos_console_messages', { level: 'error', types: ['log'] })), /level: did you mean types/);
+    // Self-guiding errors: wrong keys, target, enum values.
+    assert.match(text(await call('cocos_get_properties', { componentType: 'cc.Label' })), /Provide uuid or path of the NODE.*never replace the target/);
+    assert.match(text(await call('cocos_set_property', { uuid: 'n', componentType: 'cc.Label', key: 'string', value: 'x' })), /componentType: only componentUuid is accepted/);
+    assert.match(text(await call('cocos_capture_node', { uuid: 'n', maxWidth: 100 })), /maxWidth: not supported.*maxBytes/);
+    assert.match(text(await call('cocos_find_node', { match: 'x' })), /match: not supported.*nameContains/);
+    assert.match(text(await call('cocos_wait_for_property', { uuid: 'n', key: 'state', equals: 1, timeoutMs: 60_000 })), /timeoutMs max is 30000; call again/);
+    assert.match(text(await call('cocos_storage', { area: 'list' })), /area must be one of: local, session, cookies/);
+    assert.match(text(await call('cocos_storage', { action: 'list', area: 'local' })), /action: not supported.*area: local, session, or cookies/);
+    const tools = (await client.listTools()).tools;
+    assert.match(tools.find(tool => tool.name === 'cocos_set_property')?.description ?? '', /cocos_call_method/);
+    assert.match(tools.find(tool => tool.name === 'cocos_wait_for_property')?.description ?? '', /timeoutMs 100\.\.30000/);
     assert.match(text(await call('cocos_find_node', { name: 'x', type: 'cc.Label' })), /Unrecognized key\(s\): type; accepted:/);
     // Stale-id note is in the tool descriptions.
     const described = (await client.listTools()).tools.find(tool => tool.name === 'cocos_get_node')!;

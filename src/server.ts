@@ -18,6 +18,7 @@ const keyGuesses: Record<string, string[]> = {
   level: ['types'], type: ['types'], activeOnly: ['active'], value: ['equals'], property: ['key'], propertyPath: ['key'], depth: ['maxDepth'],
   component: ['componentType', 'componentUuid'],
 };
+const componentUuidOnly = 'only componentUuid is accepted; list it with cocos_get_components';
 // Strict object whose unknown-key error also lists the accepted keys, likely intended keys, and per-tool hints.
 const obj = <T extends z.ZodRawShape>(shape: T, hints: Record<string, string> = {}) => z.object(shape, { error: issue => {
   if (issue.code !== 'unrecognized_keys') return undefined;
@@ -50,7 +51,7 @@ const propertyValue = z.union([
 // Every node tool takes uuid or path. Paths survive reloads but are not unique, so a path must match exactly one node.
 const target = { uuid: blank(z.string().min(1).max(200)), path: blank(z.string().min(1).max(10_000)) };
 const oneTarget = (value: { uuid?: string | undefined; path?: string | undefined }) => (value.uuid === undefined) !== (value.path === undefined);
-const oneTargetMessage = { error: (issue: { input?: unknown }) => (issue.input as Target | undefined)?.uuid === undefined && (issue.input as Target | undefined)?.path === undefined ? 'Provide uuid or path' : 'Provide uuid or path, not both' };
+const oneTargetMessage = { error: (issue: { input?: unknown }) => (issue.input as Target | undefined)?.uuid === undefined && (issue.input as Target | undefined)?.path === undefined ? 'Provide uuid or path of the NODE; componentUuid and componentType only pick a component on that node and never replace the target' : 'Provide uuid or path, not both' };
 type Target = { pageUrl?: string | undefined; uuid?: string | undefined; path?: string | undefined };
 
 async function resolveUuid(page: Page, input: Target): Promise<string> {
@@ -287,7 +288,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
 
   server.registerTool('cocos_find_node', {
     description: 'Find Cocos nodes with bounded exact and filter criteria. text (exact, trimmed) and textContains match the visible string of a Label or RichText, so a button can be found by what it says; matches carry that text.',
-    inputSchema: obj({ pageUrl, uuid: blank(z.string().min(1).max(200)), name: blank(z.string().min(1).max(500)), path: blank(z.string().min(1).max(10_000)), nameContains: blank(z.string().min(1).max(500)), componentType: blank(z.string().min(1).max(120)), active: z.boolean().optional(), pathPrefix: blank(z.string().min(1).max(10_000)), text: blank(z.string().min(1).max(500)), textContains: blank(z.string().min(1).max(500)), limit: z.number().int().min(1).max(100).optional() }).strict()
+    inputSchema: obj({ pageUrl, uuid: blank(z.string().min(1).max(200)), name: blank(z.string().min(1).max(500)), path: blank(z.string().min(1).max(10_000)), nameContains: blank(z.string().min(1).max(500)), componentType: blank(z.string().min(1).max(120)), active: z.boolean().optional(), pathPrefix: blank(z.string().min(1).max(10_000)), text: blank(z.string().min(1).max(500)), textContains: blank(z.string().min(1).max(500)), limit: z.number().int().min(1).max(100).optional() }, { match: 'not supported: use name (exact) or nameContains (substring), or text and textContains for a visible label' }).strict()
       .refine(value => [value.uuid, value.name, value.path, value.nameContains, value.componentType, value.active, value.pathPrefix, value.text, value.textContains].some(item => item !== undefined), 'Provide at least one filter'),
     annotations: readOnly,
   }, input => execute({ action: 'findNode', uuid: input.uuid, name: input.name, path: input.path, nameContains: input.nameContains, componentType: input.componentType, active: input.active, pathPrefix: input.pathPrefix, text: input.text, textContains: input.textContains, limit: input.limit }, input.pageUrl));
@@ -318,7 +319,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
 
   server.registerTool('cocos_capture_node', {
     description: 'Capture a bounded viewport-clipped PNG for one visible Cocos UI node UUID. Pass maxBytes to cap the base64 image size when the client rejects large results.',
-    inputSchema: obj({ pageUrl, ...target, maxBytes: z.number().int().min(1_000).max(200_000).optional() }).refine(oneTarget, oneTargetMessage),
+    inputSchema: obj({ pageUrl, ...target, maxBytes: z.number().int().min(1_000).max(200_000).optional() }, { maxWidth: 'not supported: the capture is viewport-clipped; cap the image size with maxBytes (1000..200000)', maxHeight: 'not supported: the capture is viewport-clipped; cap the image size with maxBytes (1000..200000)' }).refine(oneTarget, oneTargetMessage),
     annotations: readOnly,
   }, input => withNode(input, (page, uuid) => (web ? captureNode : nativeCaptureNode)(page, uuid, input.maxBytes)));
 
@@ -364,8 +365,8 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
   };
 
   server.registerTool('cocos_wait_for_property', {
-    description: 'Poll one top-level property of a Cocos node or component until it equals a value (equals), differs from one (notEquals), or its string form matches a regular expression (matches), or the timeout passes. Booleans, numbers, and strings of different types compare by string form ("true" matches true, "8000" matches 8000). Missing nodes never match.',
-    inputSchema: obj({ pageUrl, ...target, componentType: blank(z.string().min(1)), componentUuid: blank(z.string().min(1)), key: z.string().min(1).max(200), ...matchFields, timeoutMs: z.number().int().min(100).max(30_000, 'timeoutMs max is 30000').optional(), intervalMs: z.number().int().min(50).max(5_000, 'intervalMs max is 5000').optional() }).refine(oneTarget, oneTargetMessage)
+    description: 'Poll one top-level property of a Cocos node or component until it equals a value (equals), differs from one (notEquals), or its string form matches a regular expression (matches), or the timeout passes (timeoutMs 100..30000, default 5000; for a longer wait call again). Booleans, numbers, and strings of different types compare by string form ("true" matches true, "8000" matches 8000). Missing nodes never match.',
+    inputSchema: obj({ pageUrl, ...target, componentType: blank(z.string().min(1)), componentUuid: blank(z.string().min(1)), key: z.string().min(1).max(200), ...matchFields, timeoutMs: z.number().int().min(100).max(30_000, 'timeoutMs max is 30000; call again for a longer wait').optional(), intervalMs: z.number().int().min(50).max(5_000, 'intervalMs max is 5000').optional() }).refine(oneTarget, oneTargetMessage)
       .refine(oneMatcher, oneMatcherMessage).refine(validRegex, 'matches is not a valid regular expression')
       .refine(value => !(value.componentType && value.componentUuid), 'Provide componentType or componentUuid, not both'),
     annotations: readOnly,
@@ -392,8 +393,8 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     }, input => executeNode(input, uuid => ({ action: 'setTransform', uuid, position: input.position, rotation: input.rotation, scale: input.scale })));
 
     server.registerTool('cocos_set_property', {
-      description: 'Update one bounded public data property selected by node and component UUID.',
-      inputSchema: obj({ pageUrl, ...target, componentUuid: z.string().min(1), key: z.string().min(1).max(200), value: propertyValue }).refine(oneTarget, oneTargetMessage),
+      description: 'Update one bounded public data property selected by node and component UUID (componentUuid and key are required). Only plain data properties are writable: accessors and setters (property is not a data property), _private and secret-like keys are refused; call a setter method through cocos_call_method instead.',
+      inputSchema: obj({ pageUrl, ...target, componentUuid: z.string().min(1), key: z.string().min(1).max(200), value: propertyValue }, { componentType: componentUuidOnly }).refine(oneTarget, oneTargetMessage),
       annotations: runtimeMutation,
     }, input => executeNode(input, uuid => ({ action: 'setProperty', uuid, componentUuid: input.componentUuid, key: input.key, value: input.value })));
 
@@ -814,7 +815,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     }).pipe(z.array(jsonValue).max(20));
     server.registerTool('cocos_call_method', {
       description: 'Call one public method on a Cocos node or component selected by UUID, with JSON arguments; {"$node": uuid}, {"$path": path}, {"$component": uuid}, and {"$asset": uuid} pass live objects. Runs arbitrary game code: it can change state, reach servers, or spend currency. Returns the bounded result or a redacted thrown error; awaitMs waits for a returned promise.',
-      inputSchema: obj({ pageUrl, ...target, componentUuid: blank(z.string().min(1)), method: z.string().min(1).max(200).regex(/^[A-Za-z$][\w$]*$/), args: boundedArgs.optional(), awaitMs: z.number().int().min(0).max(30_000).optional(), maxDepth: z.number().int().min(0).max(6).optional() }, { componentType: 'only componentUuid is accepted; list it with cocos_get_components' }).refine(oneTarget, oneTargetMessage).meta({ $defs: { methodJsonValue: jsonValueSchema } }),
+      inputSchema: obj({ pageUrl, ...target, componentUuid: blank(z.string().min(1)), method: z.string().min(1).max(200).regex(/^[A-Za-z$][\w$]*$/), args: boundedArgs.optional(), awaitMs: z.number().int().min(0).max(30_000).optional(), maxDepth: z.number().int().min(0).max(6).optional() }, { componentType: componentUuidOnly }).refine(oneTarget, oneTargetMessage).meta({ $defs: { methodJsonValue: jsonValueSchema } }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     }, input => executeNode(input, uuid => ({ action: 'callMethod', uuid, componentUuid: input.componentUuid, method: input.method, args: input.args ?? [], awaitMs: input.awaitMs, maxDepth: input.maxDepth })));
   }
@@ -842,7 +843,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
 
     server.registerTool('cocos_storage', {
       description: 'Read localStorage or sessionStorage entries, or cookie names and attributes for the page. Secret-like keys and every cookie value are masked; JSON values are masked by key.',
-      inputSchema: obj({ pageUrl, area: z.enum(['local', 'session', 'cookies']), keyContains: blank(z.string().min(1).max(200)), limit: z.number().int().min(1).max(500).optional() }),
+      inputSchema: obj({ pageUrl, area: z.enum(['local', 'session', 'cookies'], 'area must be one of: local, session, cookies'), keyContains: blank(z.string().min(1).max(200)), limit: z.number().int().min(1).max(500).optional() }, { action: 'not supported: this tool only reads; choose area: local, session, or cookies' }),
       annotations: browserData,
     }, input => run(async () => storage(await browser.page(input.pageUrl), input.area, input.keyContains, input.limit)));
   }
