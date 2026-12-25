@@ -146,6 +146,18 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
   return structured(await client.callTool({ name, arguments: args }));
 }
 
+// Screenshot results carry no structuredContent: metadata is the text block, the picture is the image block.
+async function captureCall(client: Client, args: Record<string, unknown>): Promise<Record<string, any>> {
+  const result = await client.callTool({ name: 'cocos_capture_node', arguments: args }) as any;
+  assert.equal(result.isError, undefined, JSON.stringify(result.content));
+  assert.equal(result.structuredContent, undefined);
+  assert.deepEqual(result.content.map((block: any) => block.type), ['text', 'image']);
+  const meta = JSON.parse(result.content[0].text);
+  assert.equal(meta.data, undefined);
+  assert.equal(result.content[1].mimeType, meta.mimeType);
+  return { ...meta, data: result.content[1].data };
+}
+
 test('production fixture checksum and live Cocos canaries pass', { timeout: 90_000 }, async () => {
   await verifyProductionFixture();
   const fixtureServer = createFixtureServer(productionFixtureRoot);
@@ -303,13 +315,13 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.equal(bounds.available, true);
     assert.ok(bounds.visible);
     assert.ok(bounds.viewport.width > 0 && bounds.viewport.height > 0);
-    const capture = await call(client, 'cocos_capture_node', { pageUrl, uuid: panelUuid });
+    const capture = await captureCall(client, { pageUrl, uuid: panelUuid });
     assert.equal(capture.captured, true);
     assert.equal(capture.mimeType, 'image/png');
     assert.ok(capture.data.length > 0);
     const canvasUuid = (await call(client, 'cocos_find_node', { pageUrl, path: '/InspectorTest/Canvas' })).matches[0].uuid as string;
     await page.setViewportSize({ width: 1024, height: 1024 });
-    const fullCapture = await call(client, 'cocos_capture_node', { pageUrl, uuid: canvasUuid });
+    const fullCapture = await captureCall(client, { pageUrl, uuid: canvasUuid });
     assert.equal(fullCapture.captured, true, JSON.stringify({ ...fullCapture, data: undefined }));
     const display = async (path: string, componentType: string) => {
       const uuid = (await call(client, 'cocos_find_node', { pageUrl, path })).matches[0].uuid as string;

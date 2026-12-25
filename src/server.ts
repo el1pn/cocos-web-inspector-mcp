@@ -117,6 +117,19 @@ function response(data: unknown) {
   };
 }
 
+type Shot = { captured: boolean; reason?: string; mimeType?: string; data?: string; width?: number; height?: number; scale?: number };
+type ImageBlock = { type: 'image'; data: string; mimeType: string };
+
+// Screenshots reach the model as MCP image blocks; base64 inside JSON text is only characters to it.
+// Only the screenshot call sites use this: other results may carry game data shaped like a shot.
+function takeImage({ data, ...meta }: Shot, images: ImageBlock[]) {
+  if (data) images.push({ type: 'image', data, mimeType: meta.mimeType! });
+  return meta;
+}
+
+// structuredContent is dropped with images: clients that prefer it would never show them.
+const withImages = (result: ReturnType<typeof response>, images: ImageBlock[]) => images.length ? { content: [...result.content, ...images] } : result;
+
 function failure(error: unknown) {
   if (error instanceof InspectorError) return { ...response({ code: error.code, message: error.message }), isError: true };
   const raw = error instanceof Error ? error.message : 'Inspector request failed';
@@ -207,10 +220,14 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     }
   };
   const execute = (request: BridgeRequest, selectedPage?: string) => run(async () => runBridge(await browser.page(selectedPage), request));
-  const withNode = async (input: Target, work: (page: Page, uuid: string) => Promise<unknown>) => {
+  const capture = async (page: Page, uuid: string, maxBytes?: number): Promise<Shot> => {
+    const shot = await (web ? captureNode : nativeCaptureNode)(page, uuid, maxBytes) as Shot;
+    return shot.captured && !shot.data ? { captured: false, reason: 'EMPTY_CAPTURE' } : shot;
+  };
+  const withNode = async <T>(input: Target, work: (page: Page, uuid: string) => Promise<T>, respond: (value: T) => ReturnType<typeof withImages> = response) => {
     try {
       const page = await browser.page(input.pageUrl);
-      return response(await work(page, await resolveUuid(page, input)));
+      return respond(await work(page, await resolveUuid(page, input)));
     } catch (error) {
       return failure(error);
     }
@@ -318,10 +335,13 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
   }, input => executeNode(input, uuid => ({ action: 'getNodeBounds', uuid })));
 
   server.registerTool('cocos_capture_node', {
-    description: 'Capture a bounded viewport-clipped PNG for one visible Cocos UI node UUID. Pass maxBytes to cap the base64 image size when the client rejects large results.',
+    description: 'Capture a bounded viewport-clipped PNG for one visible Cocos UI node UUID. The image comes back as an image content block, with its metadata as JSON text. Pass maxBytes to cap the base64 image size when the client rejects large results.',
     inputSchema: obj({ pageUrl, ...target, maxBytes: z.number().int().min(1_000).max(200_000).optional() }, { maxWidth: 'not supported: the capture is viewport-clipped; cap the image size with maxBytes (1000..200000)', maxHeight: 'not supported: the capture is viewport-clipped; cap the image size with maxBytes (1000..200000)' }).refine(oneTarget, oneTargetMessage),
     annotations: readOnly,
-  }, input => withNode(input, (page, uuid) => (web ? captureNode : nativeCaptureNode)(page, uuid, input.maxBytes)));
+  }, input => withNode(input, (page, uuid) => capture(page, uuid, input.maxBytes), shot => {
+    const images: ImageBlock[] = [];
+    return withImages(response(takeImage(shot, images)), images);
+  }));
 
   server.registerTool('cocos_get_components', {
     description: 'List bounded component summaries for one Cocos node UUID.',
@@ -570,7 +590,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       if (step.do === 'drag') return { ok: true, detail: await (web ? dragNode(page, uuid, step.dx, step.dy, step.steps, step.durationMs) : nativeDrag(page, uuid, step.dx, step.dy, step.durationMs)) };
       if (step.do === 'set_property') return { ok: true, detail: await runBridge(page, { action: 'setProperty', uuid, componentUuid: step.componentUuid, key: step.key, value: step.value }) };
       if (step.do === 'screenshot') {
-        const shot = await (web ? captureNode : nativeCaptureNode)(page, uuid, step.maxBytes ?? 50_000) as { captured?: boolean; reason?: string };
+        const shot = await capture(page, uuid, step.maxBytes ?? 50_000);
         return shot.captured ? { ok: true, detail: shot } : { ok: false, reason: `Screenshot failed: ${shot.reason ?? 'not captured'}` };
       }
       if (step.do === 'type') return { ok: true, detail: await (web ? typeText : nativeTypeText)(page, uuid, step.text, step.submit ?? false) };
@@ -579,7 +599,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       return step.ifPresent ? { ok: true, skipped: true, reason: clicked.reason ?? 'Not clickable' } : { ok: false, reason: clicked.reason ?? 'Not clickable' };
     };
     server.registerTool('cocos_run_steps', {
-      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request whose URL contains a string, optionally a method and exact status, completes after the flow started or the previous wait_network; needs --allow-browser-data; top level only), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
+      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request whose URL contains a string, optionally a method and exact status, completes after the flow started or the previous wait_network; needs --allow-browser-data; top level only), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only; it comes back as an image content block, and the step value\'s image field is the 1-based number of that block), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
       inputSchema: obj({ pageUrl, steps: z.array(stepSchema).min(1).max(20), totalTimeoutMs: z.number().int().min(1_000).max(120_000).optional() }),
       annotations: realInput,
     }, async input => {
@@ -596,6 +616,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         if (input.steps.some(step => step.do === 'wait_network')) net.after = (await listRequests(page)).reduce((max, row) => Math.max(max, row.id), 0);
         const deadline = Date.now() + (input.totalTimeoutMs ?? 60_000);
         const results: Array<Record<string, unknown>> = [];
+        const images: ImageBlock[] = [];
         let failedAt: number | undefined;
         for (const [i, step] of input.steps.entries()) {
           const started = Date.now();
@@ -604,7 +625,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
           if (started >= deadline) { results.push({ i, do: step.do, ...label, ok: false, ms: 0, reason: 'totalTimeoutMs exceeded' }); failedAt = i; break; }
           try {
             const { detail, ...result } = await runStep(page, step, deadline, net);
-            results.push({ i, do: step.do, ...label, ...result, ...(['read', 'wait_property', 'assert', 'repeat', 'screenshot', 'set_property', 'wait_network', 'advance_time', 'frame_profile'].includes(step.do) ? { value: detail } : {}), ms: Date.now() - started });
+            // Only a successful screenshot step has a detail: its image moves to its own block and the value keeps the block number.
+            const value = step.do === 'screenshot' && detail ? { ...takeImage(detail as Shot, images), image: images.length } : detail;
+            results.push({ i, do: step.do, ...label, ...result, ...(['read', 'wait_property', 'assert', 'repeat', 'screenshot', 'set_property', 'wait_network', 'advance_time', 'frame_profile'].includes(step.do) ? { value } : {}), ms: Date.now() - started });
           } catch (error) {
             const failed = failure(error).structuredContent as { code: string; message: string };
             results.push({ i, do: step.do, ...label, ok: false, ms: Date.now() - started, reason: `${failed.code}: ${failed.message}` });
@@ -616,7 +639,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         if (failedAt !== undefined && web && options.allowBrowserData) {
           consoleErrors = await consoleMessages(page, { types: ['error', 'pageerror'], limit: 5 }).then(result => (result as { messages: unknown }).messages, () => undefined);
         }
-        return response({ completed: failedAt === undefined, ...(failedAt === undefined ? {} : { failedAt }), steps: results, notRun: input.steps.length - results.length, ...(consoleErrors ? { consoleErrors } : {}) });
+        return withImages(response({ completed: failedAt === undefined, ...(failedAt === undefined ? {} : { failedAt }), steps: results, notRun: input.steps.length - results.length, ...(consoleErrors ? { consoleErrors } : {}) }), images);
       } catch (error) {
         return failure(error);
       }

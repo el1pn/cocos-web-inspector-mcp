@@ -1796,13 +1796,92 @@ test('MCP run_steps assert, repeat, set_property, drag, and screenshot steps', a
     assert.match(missed.steps[0].reason, /did not reach the expected value within 2 iterations/);
     const inner = (await run([{ do: 'repeat', times: 2, steps: [{ do: 'assert', path: '/Score', key: 'string', equals: 'nope' }] }])).structuredContent;
     assert.match(inner.steps[0].reason, /repeat 1\/2 step 0 \(assert\): Assert failed/);
-    const dragged = (await run([{ do: 'drag', path: '/List', dx: 0, dy: -50 }, { do: 'screenshot', path: '/List' }])).structuredContent;
+    // A result with an image has no structuredContent: its report is the text block.
+    const dragged = JSON.parse((await run([{ do: 'drag', path: '/List', dx: 0, dy: -50 }, { do: 'screenshot', path: '/List' }])).content[0].text);
     assert.equal(dragged.completed, true, JSON.stringify(dragged));
     for (const step of [{ do: 'repeat', times: 21, steps: [{ do: 'sleep', ms: 1 }] }, { do: 'repeat', times: 1, steps: [] }, { do: 'repeat', times: 1, steps: [{ do: 'repeat', times: 1, steps: [{ do: 'sleep', ms: 1 }] }] }, { do: 'repeat', times: 1, steps: [{ do: 'screenshot', path: '/a' }] }, { do: 'assert', path: '/a', key: 'k' }, { do: 'drag', path: '/a', dx: 0, dy: 0 }]) {
       assert.equal((await run([step])).isError, true, JSON.stringify(step));
     }
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
+test('MCP screenshots come back as image content blocks, not base64 in text', async () => {
+  let shots = 0;
+  let empty = false;
+  const taken: string[] = [];
+  const page: any = {
+    url: () => 'http://localhost:3000',
+    screenshot: async () => {
+      const buffer = Buffer.from(empty ? '' : `distinct-shot-${++shots}`);
+      taken.push(buffer.toString('base64'));
+      return buffer;
+    },
+    evaluate: async (_fn: unknown, request: any) => {
+      if (!request) return 0;
+      if (request.action === 'findNode') return { matches: [{ uuid: request.path, activeInHierarchy: true }] };
+      if (request.action === 'getNodeBounds') return request.uuid === 'off'
+        ? { available: true, visible: false, reason: 'INACTIVE' }
+        : { available: true, visible: true, clippedViewport: { x: 0, y: 0, width: 10, height: 20 } };
+      if (request.action === 'getProperties') return { properties: { string: 'Score 42' } };
+      throw new Error(`unexpected ${request.action}`);
+    },
+  };
+  const connect = async (native: boolean) => {
+    const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, native });
+    const client = new Client({ name: 'self-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return { call: async (name: string, args: Record<string, unknown>) => await client.callTool({ name, arguments: args }) as any, close: () => Promise.allSettled([client.close(), server.close()]) };
+  };
+  const occurrences = (result: unknown, part: string) => JSON.stringify(result).split(part).length - 1;
+  const web = await connect(false);
+  const native = await connect(true);
+  try {
+    const single = await web.call('cocos_capture_node', { uuid: 'n' });
+    assert.equal('structuredContent' in single, false);
+    assert.deepEqual(single.content.map((block: any) => block.type), ['text', 'image']);
+    assert.deepEqual(JSON.parse(single.content[0].text), { captured: true, mimeType: 'image/png', width: 10, height: 20 });
+    assert.deepEqual(single.content[1], { type: 'image', data: taken[0], mimeType: 'image/png' });
+    assert.equal(occurrences(single, taken[0]!), 1);
+
+    const noted = await web.call('cocos_capture_node', { uuid: 'n', path: '/A' });
+    assert.deepEqual(noted.content.map((block: any) => block.type), ['text', 'image', 'text']);
+    assert.match(noted.content[2].text, /^Note: uuid and path were both given/);
+
+    const before = taken.length;
+    const flow = await web.call('cocos_run_steps', { steps: [{ do: 'screenshot', path: '/A' }, { do: 'screenshot', path: '/B' }, { do: 'assert', path: '/Score', key: 'string', equals: 'nope' }] });
+    assert.equal('structuredContent' in flow, false);
+    assert.equal(flow.isError, undefined);
+    assert.deepEqual(flow.content.slice(1), taken.slice(before).map(data => ({ type: 'image', data, mimeType: 'image/png' })));
+    const report = JSON.parse(flow.content[0].text);
+    assert.equal(report.completed, false);
+    assert.equal(report.failedAt, 2);
+    assert.deepEqual(report.steps.slice(0, 2).map((step: any) => step.value), [1, 2].map(image => ({ captured: true, mimeType: 'image/png', width: 10, height: 20, image })));
+    for (const data of taken.slice(before)) assert.equal(occurrences(flow, data), 1);
+
+    // No image: the result keeps its text and structuredContent, on web and native (native stops before adb here).
+    const assertPlain = (result: any) => {
+      assert.deepEqual(result.content.map((block: any) => block.type), ['text']);
+      // The in-memory transport keeps undefined keys that real JSON transport drops.
+      assert.deepEqual(JSON.parse(result.content[0].text), JSON.parse(JSON.stringify(result.structuredContent)));
+    };
+    const failures: Array<[typeof web, string, string]> = [[web, 'off', 'INACTIVE'], [native, 'off', 'INACTIVE'], [web, 'n', 'EMPTY_CAPTURE']];
+    for (const [server, uuid, reason] of failures) {
+      empty = reason === 'EMPTY_CAPTURE';
+      const capture = await server.call('cocos_capture_node', { uuid });
+      assertPlain(capture);
+      assert.deepEqual(capture.structuredContent, { captured: false, reason });
+      const failed = await server.call('cocos_run_steps', { steps: [{ do: 'screenshot', path: uuid === 'off' ? 'off' : '/A' }, { do: 'sleep', ms: 1 }] });
+      assertPlain(failed);
+      assert.equal(failed.structuredContent.completed, false);
+      assert.equal(failed.structuredContent.notRun, 1);
+      assert.equal(failed.structuredContent.steps[0].reason, `Screenshot failed: ${reason}`);
+    }
+  } finally {
+    await web.close();
+    await native.close();
   }
 });
 

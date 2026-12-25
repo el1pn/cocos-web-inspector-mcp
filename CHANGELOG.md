@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Changed
+
+- `cocos_capture_node` and the `screenshot` step of `cocos_run_steps` return the picture as an MCP image content block instead of base64 inside JSON text, so the model sees it. The text block keeps the metadata (each `screenshot` step value adds `image`, its 1-based image block number), and a result carrying an image has no `structuredContent`. A capture that yields no bytes now reports `captured: false` with `EMPTY_CAPTURE`.
+
 ## 2.7.0
 
 ### Added
