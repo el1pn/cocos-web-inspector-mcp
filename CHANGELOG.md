@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 2.8.1
 
 ### Fixed
 
