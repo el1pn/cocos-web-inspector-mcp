@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Fixed
+
+- On web builds, `cocos_network_requests`, `cocos_network_request`, and the `wait_network` step no longer lose a request once about 100 newer ones arrive. The server records the last 1000 requests per page from the moment it attaches, including pages and popups opened later. Requests from a non-loopback page to non-loopback URLs are not recorded; a navigation that leaves a loopback page, with its redirects, still is.
+
 ## 2.8.1
 
 ### Fixed

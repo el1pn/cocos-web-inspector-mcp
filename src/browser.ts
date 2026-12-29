@@ -1,4 +1,4 @@
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 
 const LOOPBACK_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
 const PAGE_PROTOCOLS = new Set(['http:', 'https:']);
@@ -77,6 +77,8 @@ export class BrowserConnection {
   #browser: Browser | undefined;
   #connecting: Promise<Browser> | undefined;
   #closed = false;
+  /** Called once for every page of a connection, open ones and later ones, popups included. */
+  onPage?: (page: Page) => void;
 
   constructor(
     private endpoint: string,
@@ -156,7 +158,16 @@ export class BrowserConnection {
 
   async newPage(): Promise<Page> {
     const browser = await this.#connect();
-    return (browser.contexts()[0] ?? await browser.newContext()).newPage();
+    let context = browser.contexts()[0];
+    if (!context) this.#watch(context = await browser.newContext());
+    return context.newPage();
+  }
+
+  #watch(context: BrowserContext): void {
+    const { onPage } = this;
+    if (!onPage) return;
+    context.pages().forEach(page => onPage(page));
+    context.on('page', onPage);
   }
 
   async close(): Promise<void> {
@@ -188,6 +199,7 @@ export class BrowserConnection {
         throw new Error('Browser connection is closed');
       }
       this.#browser = browser;
+      if (this.onPage) browser.contexts().forEach(context => this.#watch(context));
       browser.on('disconnected', () => {
         if (this.#browser === browser) this.#browser = undefined;
       });

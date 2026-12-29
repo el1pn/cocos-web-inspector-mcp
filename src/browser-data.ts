@@ -1,5 +1,5 @@
 import type { Page, Request } from 'playwright-core';
-import { InspectorError } from './browser.js';
+import { InspectorError, validateLocalUrl } from './browser.js';
 
 // Browser data tools (console, network, storage) run only behind --allow-browser-data.
 // Redaction is best effort: secret-like keys, auth headers, cookie values, JWTs, and bearer tokens are masked; free text can still leak.
@@ -128,8 +128,55 @@ function within<T, F>(promise: Promise<T>, ms: number, fallback: F): Promise<T |
   return Promise.race([promise, new Promise<F>(resolve => { timer = setTimeout(resolve, ms, fallback); })]).finally(() => clearTimeout(timer));
 }
 
+// page.requests() keeps only about the last 100 requests, so record them from the moment the server sees the page.
+const MAX_REQUESTS = 1_000;
+const histories = new WeakMap<Page, { seen: Set<Request>; seeded: Promise<void> }>();
+
+function keep(seen: Set<Request>, requests: Iterable<Request>) {
+  for (const request of requests) seen.add(request);
+  for (const oldest of seen) {
+    if (seen.size <= MAX_REQUESTS) break;
+    seen.delete(oldest);
+  }
+}
+
+function isLocal(url: string): boolean {
+  try {
+    validateLocalUrl(url, true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function recordRequests(page: Page) {
+  let history = histories.get(page);
+  if (history) return history;
+  const seen = new Set<Request>();
+  // Every tab is recorded, so skip remote-to-remote traffic: it must not surface if the tab later navigates to loopback.
+  const wanted = (request: Request) => isLocal(page.url()) || isLocal(request.url());
+  // Listen first, then seed with what Playwright already holds, so nothing falls between the two.
+  page.on('request', request => { if (wanted(request)) keep(seen, [request]); });
+  const seeded = page.requests().then(earlier => {
+    const live = [...seen];
+    seen.clear();
+    keep(seen, [...earlier.filter(wanted), ...live]);
+  }, () => undefined);
+  histories.set(page, history = { seen, seeded });
+  return history;
+}
+
+async function recordedRequests(page: Page): Promise<Request[]> {
+  const { seen, seeded } = recordRequests(page);
+  await seeded;
+  // Ordering barrier only: the round trip delivers earlier request events, which the wait_network baseline relies on.
+  // Its result is discarded: after Playwright collects old Request objects it returns new ones, which would duplicate rows.
+  await page.requests();
+  return [...seen];
+}
+
 export async function networkRequests(page: Page, options: RequestFilter): Promise<unknown> {
-  const rows = (await page.requests()).map(request => {
+  const rows = (await recordedRequests(page)).map(request => {
     const response = request.existingResponse();
     const failure = request.failure()?.errorText;
     const timing = request.timing();
@@ -143,7 +190,7 @@ export async function networkRequests(page: Page, options: RequestFilter): Promi
       ...(timing.responseEnd > 0 ? { durationMs: Math.round(timing.responseEnd) } : {}),
     };
   });
-  return selectRequests(rows, options, 'Requests since this server attached; Playwright drops old entries to bound memory.');
+  return selectRequests(rows, options, `Requests since this server attached; the last ${MAX_REQUESTS} per page are kept.`);
 }
 
 type RequestRow = { url: string; resourceType: string; status: number | null; failure?: string };
@@ -159,7 +206,7 @@ export function selectRequests<T extends RequestRow>(rows: T[], options: Request
 }
 
 export async function networkRequest(page: Page, id: number, includeBody: boolean): Promise<unknown> {
-  const request = (await page.requests()).find(candidate => requestIds.get(candidate) === id);
+  const request = (await recordedRequests(page)).find(candidate => requestIds.get(candidate) === id);
   if (!request) throw new InspectorError('REQUEST_NOT_FOUND', `Request ${id} not found; list requests again, older entries are dropped`);
   const response = request.existingResponse();
   const post = request.postData();

@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection } from '../src/browser.js';
 import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, typeText } from '../src/bridge.js';
-import { redactBody, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
+import { networkRequest, networkRequests, recordRequests, redactBody, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
 import { cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, parseCocosLogcat } from '../src/native.js';
 import { createServer } from '../src/server.js';
 import { ChromeLauncher } from '../src/chrome.js';
@@ -1893,10 +1893,13 @@ test('MCP run_steps wait_network ignores earlier requests, matches method and st
     timing: () => ({ responseEnd: 12 }),
   });
   const requests: any[] = [make('http://localhost/api/login', 'POST', 200)];
+  let listener: ((request: unknown) => void) | undefined;
+  const send = (...added: any[]) => { requests.push(...added); added.forEach(request => listener?.(request)); };
   const page: any = {
     url: () => 'http://localhost:3000',
+    on: (_event: string, added: (request: unknown) => void) => { listener = added; },
     requests: async () => requests,
-    mouse: { move: async () => {}, down: async () => { requests.push(make('http://localhost/api/login', 'POST', 500), make('http://localhost/api/play?token=abc', 'GET', 200)); }, up: async () => {} },
+    mouse: { move: async () => {}, down: async () => { send(make('http://localhost/api/login', 'POST', 500), make('http://localhost/api/play?token=abc', 'GET', 200)); }, up: async () => {} },
     evaluate: async (_fn: unknown, request: any) => {
       if (!request) return 0;
       if (request.action === 'findNode') return { matches: [{ uuid: 'btn', activeInHierarchy: true }] };
@@ -1923,7 +1926,7 @@ test('MCP run_steps wait_network ignores earlier requests, matches method and st
     assert.equal(flow.completed, true, JSON.stringify(flow));
     assert.equal(flow.steps[1].value.status, 200);
     assert.doesNotMatch(JSON.stringify(flow), /token=abc/, 'secret query values stay masked');
-    requests.push(make('http://localhost/api/buy', 'POST', 403), make('http://localhost/api/buy', 'POST', null, 'net::ERR_FAILED'));
+    send(make('http://localhost/api/buy', 'POST', 403), make('http://localhost/api/buy', 'POST', null, 'net::ERR_FAILED'));
     const wrong = (await run([{ do: 'click', path: '/Login' }, { do: 'wait_network', urlContains: '/api/login', status: 200, timeoutMs: 500, intervalMs: 50 }])).structuredContent;
     assert.match(wrong.steps[1].reason, /returned 500, expected 200/);
     const inRepeat = await run([{ do: 'repeat', times: 1, steps: [{ do: 'wait_network', urlContains: 'x' }] }]);
@@ -1939,6 +1942,78 @@ test('MCP run_steps wait_network ignores earlier requests, matches method and st
   } finally {
     await Promise.allSettled([off.client.close(), off.server.close()]);
   }
+});
+
+test('network history keeps the last 1000 requests in send order behind one listener', async () => {
+  const make = (path: string): any => ({
+    url: () => new URL(path, 'http://localhost/').href, method: () => 'GET', resourceType: () => 'fetch',
+    existingResponse: () => null, failure: () => null, timing: () => ({ responseEnd: -1 }),
+  });
+  const fake = (first: Promise<any[]>, address = 'http://localhost:3000/') => {
+    const listeners: Array<(request: any) => void> = [];
+    const state = { address, later: [] as any[] };
+    let calls = 0;
+    const page: any = { url: () => state.address, on: (_event: string, listener: (request: any) => void) => listeners.push(listener), requests: () => calls++ === 0 ? first : Promise.resolve(state.later) };
+    return { page, state, listeners, emit: (request: any) => listeners.forEach(listener => listener(request)) };
+  };
+  const list = async (page: any) => await networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) as { matched: number; requests: Array<{ id: number; url: string }> };
+  const paths = async (page: any) => (await list(page)).requests.map(row => new URL(row.url).pathname.slice(1));
+
+  let seed!: (requests: any[]) => void;
+  const { page, state, listeners, emit } = fake(new Promise(resolve => { seed = resolve; }));
+  recordRequests(page);
+  recordRequests(page);
+  assert.equal(listeners.length, 1);
+  const earlier = [make('a'), make('b')];
+  emit(earlier[1]);
+  emit(make('c'));
+  seed(earlier);
+  assert.deepEqual(await paths(page), ['a', 'b', 'c'], 'seed before live events, without duplicates');
+  // Playwright hands out new objects for the same requests once it has collected the old ones.
+  state.later = [make('a'), make('b'), make('c')];
+  assert.deepEqual(await paths(page), ['a', 'b', 'c'], 'a later read adds no rows');
+
+  const oldest = (await list(page)).requests[0]!.id;
+  for (let index = 0; index < 1_000; index++) emit(make(`later${index}`));
+  const full = await list(page);
+  assert.equal(full.matched, 1_000);
+  assert.equal(full.requests[0]!.url, 'http://localhost/later0');
+  await assert.rejects(networkRequest(page, oldest, false), { code: 'REQUEST_NOT_FOUND' });
+
+  let lateSeed!: (requests: any[]) => void;
+  const busy = fake(new Promise(resolve => { lateSeed = resolve; }));
+  recordRequests(busy.page);
+  for (let index = 0; index < 999; index++) busy.emit(make(`live${index}`));
+  lateSeed([make('a'), make('b')]);
+  const merged = await paths(busy.page);
+  assert.equal(merged.length, 1_000, 'the seed path is capped too');
+  assert.deepEqual([merged[0], merged[1]], ['b', 'live0']);
+
+  const failed = fake(Promise.reject(new Error('page closed')));
+  recordRequests(failed.page);
+  failed.emit(make('kept'));
+  assert.deepEqual(await paths(failed.page), ['kept'], 'a rejected seed is swallowed');
+
+  const remote = fake(Promise.resolve([make('https://example.com/seeded-remote'), make('seeded-local')]), 'https://example.com/account');
+  recordRequests(remote.page);
+  remote.emit(make('https://example.com/live-remote'));
+  remote.emit(make('live-local'));
+  assert.deepEqual(await paths(remote.page), ['seeded-local', 'live-local'], 'a remote page records only its loopback requests');
+  remote.state.address = 'http://localhost:3000/';
+  remote.emit(make('https://example.com/api'));
+  assert.deepEqual(await paths(remote.page), ['seeded-local', 'live-local', 'api'], 'filtered when sent, not when listed');
+
+  const local = fake(Promise.resolve([make('https://example.com/seeded-api')]));
+  recordRequests(local.page);
+  local.emit(make('https://example.com/form-post'));
+  assert.deepEqual(await paths(local.page), ['seeded-api', 'form-post'], 'a loopback page keeps remote requests');
+
+  const blank = fake(Promise.resolve([]), 'about:blank');
+  recordRequests(blank.page);
+  blank.emit(make('https://example.com/popup'));
+  blank.emit(make('data:text/plain,x'));
+  blank.emit(make('first-navigation'));
+  assert.deepEqual(await paths(blank.page), ['first-navigation'], 'a new page keeps its first loopback navigation');
 });
 
 test('MCP run_steps assert_no_errors, advance_time, and frame_profile budget', async () => {

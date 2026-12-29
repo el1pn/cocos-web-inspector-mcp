@@ -1017,6 +1017,8 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     if (path.startsWith('/hold')) { held.set(path, () => response.end('released')); return; }
     if (path.startsWith('/partial')) { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"a":'); return; }
     if (path.startsWith('/reset')) { request.socket.destroy(); return; }
+    if (path.startsWith('/missing')) { response.writeHead(404).end(); return; }
+    if (path.startsWith('/api/')) { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"level":7}'); return; }
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end('<p>ok</p>');
   });
@@ -1134,6 +1136,54 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
       await fire('/reset');
       const rows = (await timed('cocos_network_requests', { urlContains: '/reset', failedOnly: true }, 4_000)).requests;
       assert.ok(rows.length >= 1 && rows[0].failure, JSON.stringify(rows));
+    });
+
+    // Far more than the ~100 requests Playwright itself keeps, sent with no tool call in between.
+    const burst = (target: Page, first: string[], count: number) => target.evaluate(async ({ first, count }) => {
+      const get = (url: string) => fetch(url).then(response => response.text()).catch(() => undefined);
+      for (const url of first) await get(url);
+      for (let index = 0; index < count; index++) await get(`/filler?${index}`);
+    }, { first, count });
+
+    await t.test('old requests survive hundreds of later ones', async () => {
+      await page.goto(pageUrl);
+      await burst(page, ['/api/history', '/missing?history', '/reset?history'], 220);
+      const [api] = await list('/api/history');
+      assert.equal(api?.status, 200);
+      assert.equal((await list('/missing?history'))[0]?.status, 404);
+      assert.match((await list('/reset?history'))[0]?.failure ?? '', /net::ERR_/);
+      const detail = await timed('cocos_network_request', { id: api!.id, includeBody: true }, 4_000);
+      assert.equal(detail.status, 200);
+      assert.deepEqual(detail.responseBody, { body: '{"level":7}', truncated: false });
+    });
+
+    await t.test('wait_network finds a call followed by hundreds of requests', async () => {
+      await page.goto(pageUrl);
+      await page.evaluate(() => { setTimeout(() => { for (const url of ['/api/burst', ...Array.from({ length: 220 }, (_, index) => `/filler?${index}`)]) void fetch(url).catch(() => undefined); }, 500); });
+      // The first poll runs before the burst and the next one after all of it.
+      const result = await flow([{ ...waitStep('/api/burst', 5_000), intervalMs: 2_000 }]);
+      assert.equal(result.completed, true, JSON.stringify(result));
+    });
+
+    await t.test('a page opened after attach and a popup are recorded from the start', async () => {
+      // The test drives the browser over its own CDP client, which resumes a new page before the server has it; wait for the server.
+      const attached = async (url: string) => {
+        for (let attempt = 0; attempt < 100 && !(await browserConnection.pages()).some(open => open.url() === url); attempt++) await sleep(50);
+      };
+      await page.goto(pageUrl);
+      const opened = await launched!.context.newPage();
+      await opened.goto(`${pageUrl}opened`);
+      await attached(`${pageUrl}opened`);
+      await burst(opened, ['/api/opened'], 150);
+      const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(() => { window.open('/popup'); })]);
+      await popup.waitForURL(`${pageUrl}popup`);
+      await attached(`${pageUrl}popup`);
+      await burst(popup, ['/api/popup'], 150);
+      for (const name of ['opened', 'popup']) {
+        const rows = (await timed('cocos_network_requests', { pageUrl: `${pageUrl}${name}`, urlContains: `/api/${name}` }, 4_000)).requests;
+        assert.deepEqual(rows.map((row: { status: number }) => row.status), [200], name);
+      }
+      await Promise.all([opened.close(), popup.close()]);
     });
   } finally {
     await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);

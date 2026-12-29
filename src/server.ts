@@ -7,7 +7,7 @@ import type { ChromeLauncher } from './chrome.js';
 import { nativeCaptureNode, nativeClick,nativeConsoleMessages, nativeDrag, nativeNetworkRequest, nativeNetworkRequests, nativePressKey, nativeTypeText, type NativeConnection } from './native.js';
 import { RecordingManager } from './recording.js';
 import { logToolCalls } from './call-log.js';
-import { consoleMessages, networkRequest, networkRequests, pageSnapshot, redactText, storage } from './browser-data.js';
+import { consoleMessages, networkRequest, networkRequests, pageSnapshot, recordRequests, redactText, storage } from './browser-data.js';
 import { captureNode, clickNode, devicePresetNames, dragNode, emulateDevice, fitsResponse, inspectCocosPage, networkProfileNames, keyPattern, pressKey, runBridge, typeText, type BridgeRequest } from './bridge.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -156,6 +156,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
   // the DOM overlays draw nothing, the 2D batcher runs in C++ where analyze_batches cannot observe it,
   // and game.step renders outside the native frame loop, which crashed a 3.8.8 Android build in the GFX pipeline.
   const web = !options.native;
+  if (web && options.allowBrowserData) (browser as BrowserConnection).onPage = recordRequests;
   const pageIds = new WeakMap<object, number>();
   const baselines = new Map<string, { snapshot: any; revision: number }>();
   let nextPageId = 1;
@@ -484,7 +485,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     type Step = z.infer<typeof stepSchema>;
     type NetCursor = { after: number; matched: Set<number>; errors: number };
     type NetRow = { id: number; method: string; url: string; status: number | null; failure?: string; durationMs?: number };
-    const listRequests = async (page: Page) => ((await (web ? networkRequests : nativeNetworkRequests)(page, { limit: 200 })) as { requests: NetRow[] }).requests;
+    const listRequests = async (page: Page) => ((await (web ? networkRequests : nativeNetworkRequests)(page, { limit: Number.MAX_SAFE_INTEGER })) as { requests: NetRow[] }).requests;
     const runStep = async (page: Page, step: Step, deadline: number, net: NetCursor): Promise<{ ok: boolean; skipped?: true; reason?: string; detail?: unknown }> => {
       if (step.do === 'sleep') { await new Promise(resolve => setTimeout(resolve, Math.min(step.ms, Math.max(deadline - Date.now(), 0)))); return { ok: true }; }
       if (step.do === 'key') return { ok: true, detail: await (web ? pressKey : nativePressKey)(page, step.key) };
@@ -854,7 +855,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     }, input => run(async () => (web ? consoleMessages : nativeConsoleMessages)(await browser.page(input.pageUrl), input)));
 
     server.registerTool('cocos_network_requests', {
-      description: 'List recent network requests since the server attached: id, method, URL with secret query values masked, resource type, status, failure, and duration. Use cocos_network_request for headers and bodies.',
+      description: 'List recent network requests since the server attached: id, method, URL with secret query values masked, resource type, status, failure, and duration. Web builds keep the last 1000 requests per page. Use cocos_network_request for headers and bodies.',
       inputSchema: obj({ pageUrl, urlContains: blank(z.string().min(1).max(500)), resourceType: blank(z.string().min(1).max(40)), failedOnly: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }),
       annotations: browserData,
     }, input => run(async () => (web ? networkRequests : nativeNetworkRequests)(await browser.page(input.pageUrl), input)));
