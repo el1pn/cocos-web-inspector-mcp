@@ -6,7 +6,14 @@ import { type Clip, fitsImage, fitsResponse, nodeCenter, runBridge, visibleClip 
 import { InspectorError, validateLocalUrl } from './browser.js';
 import { redactBody, redactHeaders, redactText, redactUrl, selectRequests } from './browser-data.js';
 
-type Evaluate = (webSocketUrl: string, expression: string, timeout: number) => Promise<unknown>;
+type Evaluate = (webSocketUrl: string, expression: string, timeout: number, budgeted?: boolean) => Promise<unknown>;
+
+/** The caller's time budget, not the connection's own limit, ran out. */
+export class BudgetExpired extends InspectorError {
+  constructor(message: string) {
+    super('CDP_UNAVAILABLE', message);
+  }
+}
 
 // Cocos native debug builds (V8) run a Node-style inspector: Runtime and Debugger domains only, no pages, one session at a time.
 // ponytail: one WebSocket per call so Chrome DevTools can attach between calls; keep a socket open if per-call latency matters.
@@ -20,7 +27,7 @@ export class NativeConnection {
     url.pathname = '/';
     this.#http = url;
     // Only the evaluate/url subset of Page that runBridge and cocos_list_pages use.
-    this.#page = { url: () => this.#http.href, evaluate: (fn: (arg: unknown) => unknown, arg?: unknown) => this.#evaluate(fn, arg) } as unknown as Page;
+    this.#page = { url: () => this.#http.href, evaluate: (fn: (arg: unknown) => unknown, arg?: unknown, budget?: number) => this.#evaluate(fn, arg, budget) } as unknown as Page;
   }
 
   async pages(): Promise<Page[]> {
@@ -33,20 +40,33 @@ export class NativeConnection {
 
   async close(): Promise<void> {}
 
-  async #targets(): Promise<Array<{ webSocketDebuggerUrl?: string }>> {
-    const response = await fetch(new URL('/json/list', this.#http), { signal: AbortSignal.timeout(10_000) });
-    return await response.json() as Array<{ webSocketDebuggerUrl?: string }>;
+  async #targets(end: number): Promise<Array<{ webSocketDebuggerUrl?: string }>> {
+    const left = end - Date.now();
+    try {
+      const response = await fetch(new URL('/json/list', this.#http), { signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, left))) });
+      return await response.json() as Array<{ webSocketDebuggerUrl?: string }>;
+    } catch (error) {
+      if (left < 10_000 && error instanceof Error && error.name === 'TimeoutError') throw new BudgetExpired(this.#unreachable(error));
+      throw error;
+    }
   }
 
-  async #evaluate(fn: (arg: unknown) => unknown, arg: unknown): Promise<unknown> {
+  #unreachable(error: unknown): string {
+    return `Unable to reach the native inspector at ${this.#http.host}: ${error instanceof Error ? error.message : 'unknown error'}; check that the debug build is running and adb sees the device (run doctor --native)`;
+  }
+
+  async #evaluate(fn: (arg: unknown) => unknown, arg: unknown, budget = Infinity): Promise<unknown> {
+    // Every stage gets only what is left of the caller's budget.
+    const end = Date.now() + budget;
     let targets: Array<{ webSocketDebuggerUrl?: string }>;
     try {
-      targets = await this.#targets();
+      targets = await this.#targets(end);
     } catch (error) {
+      if (error instanceof BudgetExpired) throw error;
       // An adb server restart or a USB drop takes the forward with it; restore it once, only to the device port this endpoint names.
-      const restored = await forwardInspector(Number(this.#http.port)).catch(() => undefined);
-      targets = restored === undefined ? [] : await this.#targets().catch(() => []);
-      if (!targets.length) throw new InspectorError('CDP_UNAVAILABLE', `Unable to reach the native inspector at ${this.#http.host}: ${error instanceof Error ? error.message : 'unknown error'}; check that the debug build is running and adb sees the device (run doctor --native)`);
+      const restored = await forwardInspector(Number(this.#http.port), end).catch(() => undefined);
+      targets = restored === undefined ? [] : await this.#targets(end).catch(() => []);
+      if (!targets.length) throw new InspectorError('CDP_UNAVAILABLE', this.#unreachable(error));
     }
     if (!Array.isArray(targets) || targets.length === 0) throw new InspectorError('NO_LOCAL_PAGE', 'Native inspector lists no target');
     const debuggerUrl = targets.find(target => target.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
@@ -55,16 +75,18 @@ export class NativeConnection {
     const socketUrl = new URL(new URL(debuggerUrl).pathname, this.#http);
     socketUrl.protocol = this.#http.protocol === 'https:' ? 'wss:' : 'ws:';
     // Functions passed here are self-contained (inspectCocos, inspectCocosPage), so their source runs as is.
-    return this.evaluateExpression(socketUrl.href, `(${fn.toString()})(${arg === undefined ? '' : JSON.stringify(arg)})`, this.timeout);
+    const left = end - Date.now();
+    return this.evaluateExpression(socketUrl.href, `(${fn.toString()})(${arg === undefined ? '' : JSON.stringify(arg)})`, Math.max(1, Math.min(this.timeout, left)), left < this.timeout);
   }
 }
 
-async function evaluateOverWebSocket(webSocketUrl: string, expression: string, timeout: number): Promise<unknown> {
+async function evaluateOverWebSocket(webSocketUrl: string, expression: string, timeout: number, budgeted?: boolean): Promise<unknown> {
   const socket = new WebSocket(webSocketUrl);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new InspectorError('CDP_UNAVAILABLE', 'Native inspector did not answer in time')), timeout);
+      const late = 'Native inspector did not answer in time';
+      timer = setTimeout(() => reject(budgeted ? new BudgetExpired(late) : new InspectorError('CDP_UNAVAILABLE', late)), timeout);
       socket.onerror = () => reject(new InspectorError('CDP_UNAVAILABLE', 'Native inspector connection failed'));
       socket.onclose = () => reject(new InspectorError('CDP_UNAVAILABLE', 'Native inspector closed the connection'));
       socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }));
@@ -87,15 +109,16 @@ async function evaluateOverWebSocket(webSocketUrl: string, expression: string, t
 // Real input and logs go through adb on the device the inspector is forwarded from. adb picks the device itself;
 // with several attached, set ANDROID_SERIAL. Arguments are numbers or a validated package name, never free text.
 const run = promisify(execFile);
-async function adbBuffer(args: string[]): Promise<Buffer> {
+// end is the caller's deadline; a timeout of 0 would mean no limit to execFile.
+async function adbBuffer(args: string[], end = Infinity): Promise<Buffer> {
   try {
-    return (await run('adb', args, { encoding: 'buffer', timeout: 15_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
+    return (await run('adb', args, { encoding: 'buffer', timeout: Math.max(1, Math.min(15_000, end - Date.now())), maxBuffer: 16 * 1024 * 1024 })).stdout;
   } catch (error) {
     const message = error instanceof Error ? error.message.split('\n')[0]! : 'unknown error';
     throw new InspectorError('CDP_UNAVAILABLE', `adb ${args[0]} failed: ${message.slice(0, 300)}; check adb devices, and set ANDROID_SERIAL when several are attached`);
   }
 }
-const adb = async (args: string[]) => (await adbBuffer(args)).toString();
+const adb = async (args: string[], end?: number) => (await adbBuffer(args, end)).toString();
 
 // ponytail: viewport coordinates equal screen pixels only for a full-screen game (the Cocos default); add the window offset for windowed apps.
 const pixel = (value: number) => String(Math.round(value));
@@ -196,9 +219,9 @@ export function inspectorPort(logcat: string, expected?: number): number | undef
 }
 
 /** Forwards the device's inspector port to the same loopback port; returns it, or undefined when no debug build has logged one. */
-export async function forwardInspector(expected?: number): Promise<number | undefined> {
-  const port = inspectorPort(await adb(['logcat', '-d', '-s', 'Cocos:D']), expected);
-  if (port !== undefined) await adb(['forward', `tcp:${port}`, `tcp:${port}`]);
+export async function forwardInspector(expected?: number, end?: number): Promise<number | undefined> {
+  const port = inspectorPort(await adb(['logcat', '-d', '-s', 'Cocos:D'], end), expected);
+  if (port !== undefined) await adb(['forward', `tcp:${port}`, `tcp:${port}`], end);
   return port;
 }
 
@@ -375,16 +398,18 @@ function nativeNetwork(query: NetworkQuery): unknown {
     }
   }
   if (query.action === 'list') return { installedAt: state.installedAt, installedNow, entries: state.entries.map(({ requestBody: _b, responseBody: _r, frames: _f, requestHeaders: _h, responseHeaders: _rh, ...summary }) => summary) };
-  const entry = state.entries.find(candidate => candidate.id === query.id);
-  return entry ? { installedAt: state.installedAt, entry } : { installedAt: state.installedAt, entry: null };
+  return { installedNow, entry: state.entries.find(candidate => candidate.id === query.id) ?? null };
 }
 
 const sinceNote = (installedAt: number, installedNow: boolean) => installedNow
   ? 'Capture started with this call; make the game send traffic, then list again.'
   : `Requests and WebSocket frames since capture started at ${new Date(installedAt).toISOString()}; the game keeps the last 200.`;
 
-export async function nativeNetworkRequests(page: Page, options: Parameters<typeof selectRequests>[1]): Promise<unknown> {
-  const { installedAt, installedNow, entries } = await page.evaluate(nativeNetwork, { action: 'list' } satisfies NetworkQuery) as { installedAt: number; installedNow: boolean; entries: any[] };
+// The native page takes a time budget for one call, which Playwright's Page type does not have.
+type BudgetedPage = { evaluate(fn: typeof nativeNetwork, query: NetworkQuery, budget?: number): Promise<unknown> };
+
+export async function nativeNetworkRequests(page: Page, options: Parameters<typeof selectRequests>[1], budget?: number): Promise<unknown> {
+  const { installedAt, installedNow, entries } = await (page as unknown as BudgetedPage).evaluate(nativeNetwork, { action: 'list' }, budget) as { installedAt: number; installedNow: boolean; entries: any[] };
   const rows = entries.map(entry => ({
     id: entry.id,
     method: entry.method,
@@ -399,8 +424,10 @@ export async function nativeNetworkRequests(page: Page, options: Parameters<type
 }
 
 export async function nativeNetworkRequest(page: Page, id: number, includeBody: boolean): Promise<unknown> {
-  const { entry } = await page.evaluate(nativeNetwork, { action: 'get', id } satisfies NetworkQuery) as { entry: any };
-  if (!entry) throw new InspectorError('REQUEST_NOT_FOUND', `Request ${id} not found; list requests again, older entries are dropped`);
+  const { installedNow, entry } = await page.evaluate(nativeNetwork, { action: 'get', id } satisfies NetworkQuery) as { installedNow: boolean; entry: any };
+  if (!entry) throw new InspectorError('REQUEST_NOT_FOUND', `Request ${id} not found; ${installedNow
+    ? 'capture started with this call, so earlier traffic, including failed requests, cannot be shown; make the game send traffic, then list again'
+    : 'list requests again, older entries are dropped'}`);
   // Split each "name: value" line at its first colon only; dates and URLs carry more.
   const headers = (raw: string): Record<string, string> => Object.fromEntries(raw.split(/\r?\n/).map(line => /^([^:]+):\s*(.*)$/.exec(line)).filter(match => !!match).map(match => [match![1]!.trim().toLowerCase(), match![2]!]));
   const frames = entry.kind === 'websocket' && includeBody ? entry.frames.map((frame: any) => ({ direction: frame.direction, at: new Date(frame.at).toISOString(), data: redactBody(frame.data).body })) : undefined;

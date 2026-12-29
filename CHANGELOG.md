@@ -7,6 +7,9 @@ All notable changes are documented here.
 ### Fixed
 
 - On web builds, `cocos_network_requests`, `cocos_network_request`, and the `wait_network` step no longer lose a request once about 100 newer ones arrive. The server records the last 1000 requests per page from the moment it attaches, including pages and popups opened later. Requests from a non-loopback page to non-loopback URLs are not recorded; a navigation that leaves a loopback page, with its redirects, still is.
+- `cocos_wait_for_property` and the `wait` and `wait_property` steps no longer sleep past their timeout when `intervalMs` is longer than the time left; they poll once more at the deadline.
+- On native builds, a `wait_network` step no longer waits up to 60 s for an inspector that stops answering: each poll is limited to what is left of the step (at least 1 s), and the first read of the request list to the first `wait_network` step's timeout (at least 1 s, never above `totalTimeoutMs`). That read now counts against `totalTimeoutMs`.
+- On native builds, `cocos_network_request` says when capture only started with that call, so earlier traffic, including failed requests, cannot be shown. Both network tool descriptions state that requests which failed before capture started cannot be recovered.
 
 ## 2.8.1
 

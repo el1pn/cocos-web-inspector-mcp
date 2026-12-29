@@ -4,7 +4,7 @@ import type { Page } from 'playwright-core';
 import { z } from 'zod';
 import { BrowserConnection, InspectorError, sanitizeUrl, validateWebPageUrl } from './browser.js';
 import type { ChromeLauncher } from './chrome.js';
-import { nativeCaptureNode, nativeClick,nativeConsoleMessages, nativeDrag, nativeNetworkRequest, nativeNetworkRequests, nativePressKey, nativeTypeText, type NativeConnection } from './native.js';
+import { BudgetExpired, nativeCaptureNode, nativeClick,nativeConsoleMessages, nativeDrag, nativeNetworkRequest, nativeNetworkRequests, nativePressKey, nativeTypeText, type NativeConnection } from './native.js';
 import { RecordingManager } from './recording.js';
 import { logToolCalls } from './call-log.js';
 import { consoleMessages, networkRequest, networkRequests, pageSnapshot, recordRequests, redactText, storage } from './browser-data.js';
@@ -380,8 +380,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       const read = await readProp(page, input, uuid);
       uuid = read.uuid;
       const matched = read.gone === undefined && matchValue(read.value, input);
-      if (matched || Date.now() >= deadline) return { matched, key: input.key, value: read.value ?? null, polls, ...(read.gone ? { gone: read.gone } : {}) };
-      await new Promise(resolve => setTimeout(resolve, input.intervalMs ?? 200));
+      const left = deadline - Date.now();
+      if (matched || left <= 0) return { matched, key: input.key, value: read.value ?? null, polls, ...(read.gone ? { gone: read.gone } : {}) };
+      await new Promise(resolve => setTimeout(resolve, Math.min(input.intervalMs ?? 200, left)));
     }
   };
 
@@ -485,7 +486,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     type Step = z.infer<typeof stepSchema>;
     type NetCursor = { after: number; matched: Set<number>; errors: number };
     type NetRow = { id: number; method: string; url: string; status: number | null; failure?: string; durationMs?: number };
-    const listRequests = async (page: Page) => ((await (web ? networkRequests : nativeNetworkRequests)(page, { limit: Number.MAX_SAFE_INTEGER })) as { requests: NetRow[] }).requests;
+    // budget bounds a native read, whose inspector can stay silent; the web history is local.
+    // The web read is unlimited so a match cannot fall behind later requests.
+    const listRequests = async (page: Page, budget: number) => ((await (web ? networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) : nativeNetworkRequests(page, { limit: 200 }, budget))) as { requests: NetRow[] }).requests;
     const runStep = async (page: Page, step: Step, deadline: number, net: NetCursor): Promise<{ ok: boolean; skipped?: true; reason?: string; detail?: unknown }> => {
       if (step.do === 'sleep') { await new Promise(resolve => setTimeout(resolve, Math.min(step.ms, Math.max(deadline - Date.now(), 0)))); return { ok: true }; }
       if (step.do === 'key') return { ok: true, detail: await (web ? pressKey : nativePressKey)(page, step.key) };
@@ -542,8 +545,17 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         // Requests seen before the flow started, or already matched by an earlier wait_network, never count: a click's request fires before this step begins.
         // Ids follow request order, not completion order, so matches are remembered one by one instead of moving the baseline.
         const stop = Math.min(Date.now() + (step.timeoutMs ?? 5_000), deadline);
+        const timedOut = { ok: false, reason: `No ${step.method ? `${step.method} ` : ''}request containing "${step.urlContains}" completed within the timeout` };
         for (;;) {
-          const hit = (await listRequests(page)).find(row => row.id > net.after && !net.matched.has(row.id) && row.url.includes(step.urlContains) && (!step.method || row.method.toUpperCase() === step.method) && (row.status !== null || row.failure));
+          let rows: NetRow[];
+          try {
+            // ponytail: the last poll may overrun the timeout by up to 1 s, so a healthy one is not cut off.
+            rows = await listRequests(page, Math.max(stop - Date.now(), 1_000));
+          } catch (error) {
+            if (error instanceof BudgetExpired) return timedOut;
+            throw error;
+          }
+          const hit = rows.find(row => row.id > net.after && !net.matched.has(row.id) && row.url.includes(step.urlContains) && (!step.method || row.method.toUpperCase() === step.method) && (row.status !== null || row.failure));
           if (hit) {
             net.matched.add(hit.id);
             const summary = { id: hit.id, method: hit.method, url: hit.url, status: hit.status, ...(hit.durationMs === undefined ? {} : { durationMs: hit.durationMs }) };
@@ -551,7 +563,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
             if (step.status !== undefined && hit.status !== step.status) return { ok: false, reason: `Request ${hit.id} ${hit.method} ${hit.url} returned ${hit.status}, expected ${step.status}` };
             return { ok: true, detail: summary };
           }
-          if (Date.now() >= stop) return { ok: false, reason: `No ${step.method ? `${step.method} ` : ''}request containing "${step.urlContains}" completed within the timeout` };
+          if (Date.now() >= stop) return timedOut;
           await new Promise(resolve => setTimeout(resolve, Math.min(step.intervalMs ?? 100, stop - Date.now())));
         }
       }
@@ -575,8 +587,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
             : step.until === 'active' ? matches.some(match => match.activeInHierarchy) : matches.every(match => !match.activeInHierarchy);
           if (done) return { ok: true };
           last = `${matches.length} matching node(s)`;
-          if (Date.now() >= stop) break;
-          await new Promise(resolve => setTimeout(resolve, step.intervalMs ?? 100));
+          const left = stop - Date.now();
+          if (left <= 0) break;
+          await new Promise(resolve => setTimeout(resolve, Math.min(step.intervalMs ?? 100, left)));
         }
         // Closing a popup often destroys its node instead of deactivating it, so 'hidden' accepts both.
         // ifPresent on a wait means the node may never show up (an optional popup): move on instead of failing the flow.
@@ -614,9 +627,12 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
           if (!web) throw new InspectorError('BROWSER_DATA_DISABLED', 'assert_no_errors reads the browser console: it is not available for native runtimes');
           net.errors = ((await consoleMessages(page, { types: ['error', 'pageerror'], limit: 1 })) as { matched: number }).matched;
         }
+        const totalTimeoutMs = input.totalTimeoutMs ?? 60_000;
+        const deadline = Date.now() + totalTimeoutMs;
         // Take the cursor before the first step so the request a click fires is already newer than it.
-        if (input.steps.some(step => step.do === 'wait_network')) net.after = (await listRequests(page)).reduce((max, row) => Math.max(max, row.id), 0);
-        const deadline = Date.now() + (input.totalTimeoutMs ?? 60_000);
+        const firstWait = input.steps.find(step => step.do === 'wait_network');
+        // The first read is part of the first wait: a silent inspector must not hold a short step for the whole flow budget. Floor as for the polls.
+        if (firstWait) net.after = (await listRequests(page, Math.min(Math.max(firstWait.timeoutMs ?? 5_000, 1_000), totalTimeoutMs))).reduce((max, row) => Math.max(max, row.id), 0);
         const results: Array<Record<string, unknown>> = [];
         const images: ImageBlock[] = [];
         let failedAt: number | undefined;
@@ -854,14 +870,15 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       annotations: browserData,
     }, input => run(async () => (web ? consoleMessages : nativeConsoleMessages)(await browser.page(input.pageUrl), input)));
 
+    const captureNote = `Capture starts ${web ? 'when the server first connects to the browser, on its first tool call that needs it' : 'with the first network call, including a wait_network step'}; requests that failed before then cannot be recovered.`;
     server.registerTool('cocos_network_requests', {
-      description: 'List recent network requests since the server attached: id, method, URL with secret query values masked, resource type, status, failure, and duration. Web builds keep the last 1000 requests per page. Use cocos_network_request for headers and bodies.',
+      description: `List recent network requests since capture started: id, method, URL with secret query values masked, resource type, status, failure, and duration. ${captureNote} Web builds keep the last 1000 requests per page. Use cocos_network_request for headers and bodies.`,
       inputSchema: obj({ pageUrl, urlContains: blank(z.string().min(1).max(500)), resourceType: blank(z.string().min(1).max(40)), failedOnly: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }),
       annotations: browserData,
     }, input => run(async () => (web ? networkRequests : nativeNetworkRequests)(await browser.page(input.pageUrl), input)));
 
     server.registerTool('cocos_network_request', {
-      description: 'Return one request by id from cocos_network_requests: headers with authorization and cookies masked, status, timing, and optionally text bodies up to 20 KB with secret-like JSON and form fields masked.',
+      description: `Return one request by id from cocos_network_requests: headers with authorization and cookies masked, status, timing, and optionally text bodies up to 20 KB with secret-like JSON and form fields masked. ${captureNote}`,
       inputSchema: obj({ pageUrl, id: z.number().int().min(1), includeBody: z.boolean().optional() }),
       annotations: browserData,
     }, input => run(async () => (web ? networkRequest : nativeNetworkRequest)(await browser.page(input.pageUrl), input.id, input.includeBody ?? false)));
