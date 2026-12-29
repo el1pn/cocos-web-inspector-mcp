@@ -1888,7 +1888,7 @@ test('MCP screenshots come back as image content blocks, not base64 in text', as
 test('MCP run_steps wait_network ignores earlier requests, matches method and status, and needs browser data', async () => {
   const make = (url: string, method: string, status: number | null, failure?: string) => ({
     url: () => url, method: () => method, resourceType: () => 'xhr',
-    response: async () => status === null ? null : { status: () => status },
+    existingResponse: () => status === null ? null : { status: () => status },
     failure: () => failure ? { errorText: failure } : null,
     timing: () => ({ responseEnd: 12 }),
   });

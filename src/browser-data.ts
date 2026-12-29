@@ -121,9 +121,16 @@ const idOf = (request: Request) => {
   return id;
 };
 
+// Playwright waits forever on an unanswered request or an unfinished body, so every such read is bounded.
+// request.response() waits too: list and detail use existingResponse(), which is null until a response arrives.
+function within<T, F>(promise: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  let timer: NodeJS.Timeout;
+  return Promise.race([promise, new Promise<F>(resolve => { timer = setTimeout(resolve, ms, fallback); })]).finally(() => clearTimeout(timer));
+}
+
 export async function networkRequests(page: Page, options: RequestFilter): Promise<unknown> {
-  const rows = await Promise.all((await page.requests()).map(async request => {
-    const response = await request.response().catch(() => null);
+  const rows = (await page.requests()).map(request => {
+    const response = request.existingResponse();
     const failure = request.failure()?.errorText;
     const timing = request.timing();
     return {
@@ -135,7 +142,7 @@ export async function networkRequests(page: Page, options: RequestFilter): Promi
       ...(failure ? { failure: failure.slice(0, 300) } : {}),
       ...(timing.responseEnd > 0 ? { durationMs: Math.round(timing.responseEnd) } : {}),
     };
-  }));
+  });
   return selectRequests(rows, options, 'Requests since this server attached; Playwright drops old entries to bound memory.');
 }
 
@@ -154,13 +161,13 @@ export function selectRequests<T extends RequestRow>(rows: T[], options: Request
 export async function networkRequest(page: Page, id: number, includeBody: boolean): Promise<unknown> {
   const request = (await page.requests()).find(candidate => requestIds.get(candidate) === id);
   if (!request) throw new InspectorError('REQUEST_NOT_FOUND', `Request ${id} not found; list requests again, older entries are dropped`);
-  const response = await request.response().catch(() => null);
+  const response = request.existingResponse();
   const post = request.postData();
   let responseBody: { body: string; truncated: boolean } | { unavailable: string } | undefined;
   if (includeBody && response) {
-    const type = (await response.headerValue('content-type').catch(() => null)) ?? '';
+    const type = response.headers()['content-type'] ?? '';
     responseBody = /json|text|javascript|xml|x-www-form-urlencoded/.test(type)
-      ? await response.text().then(redactBody, () => ({ unavailable: 'BODY_EVICTED' }))
+      ? await within(response.text().then(redactBody, () => ({ unavailable: 'BODY_EVICTED' })), 5_000, { unavailable: 'BODY_PENDING' })
       : { unavailable: `BINARY ${type.slice(0, 100)}` };
   }
   return {
@@ -168,9 +175,9 @@ export async function networkRequest(page: Page, id: number, includeBody: boolea
     method: request.method(),
     url: redactUrl(request.url()),
     resourceType: request.resourceType(),
-    requestHeaders: redactHeaders(await request.allHeaders().catch(() => request.headers())),
+    requestHeaders: redactHeaders(await within(request.allHeaders().catch(() => request.headers()), 1_000, request.headers())),
     ...(includeBody && post ? { requestBody: redactBody(post) } : {}),
-    ...(response ? { status: response.status(), statusText: response.statusText().slice(0, 200), responseHeaders: redactHeaders(await response.allHeaders().catch(() => response.headers())) } : {}),
+    ...(response ? { status: response.status(), statusText: response.statusText().slice(0, 200), responseHeaders: redactHeaders(await within(response.allHeaders().catch(() => response.headers()), 1_000, response.headers())) } : {}),
     ...(request.failure() ? { failure: request.failure()!.errorText.slice(0, 300) } : {}),
     ...(responseBody ? { responseBody } : {}),
     timing: request.timing(),

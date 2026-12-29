@@ -2,6 +2,13 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Fixed
+
+- `cocos_network_requests`, `cocos_network_request`, and the `wait_network` step no longer hang on a request that never gets a response or a body that never ends, and `wait_network` honors `timeoutMs` and `totalTimeoutMs` again. A pending request is listed with `status: null`. A body still unfinished after 5 s reads as `unavailable: BODY_PENDING`.
+- On web builds, request ids follow the order requests were sent, not the order responses arrived. A `wait_network` step can match a request sent before the one an earlier step matched; no request matches twice.
+
 ## 2.8.0
 
 ### Changed

@@ -482,7 +482,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       obj({ do: z.literal('repeat'), times: z.number().int().min(1).max(20), steps: z.array(z.discriminatedUnion('do', simpleSteps)).min(1).max(10), until: obj({ ...stepTarget, componentType: blank(z.string().min(1)), key: z.string().min(1).max(200), ...matchFields }).refine(oneTarget, oneTargetMessage).refine(oneMatcher, oneMatcherMessage).refine(validRegex, 'matches is not a valid regular expression').optional() }),
     ]);
     type Step = z.infer<typeof stepSchema>;
-    type NetCursor = { after: number; errors: number };
+    type NetCursor = { after: number; matched: Set<number>; errors: number };
     type NetRow = { id: number; method: string; url: string; status: number | null; failure?: string; durationMs?: number };
     const listRequests = async (page: Page) => ((await (web ? networkRequests : nativeNetworkRequests)(page, { limit: 200 })) as { requests: NetRow[] }).requests;
     const runStep = async (page: Page, step: Step, deadline: number, net: NetCursor): Promise<{ ok: boolean; skipped?: true; reason?: string; detail?: unknown }> => {
@@ -539,18 +539,19 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       }
       if (step.do === 'wait_network') {
         // Requests seen before the flow started, or already matched by an earlier wait_network, never count: a click's request fires before this step begins.
+        // Ids follow request order, not completion order, so matches are remembered one by one instead of moving the baseline.
         const stop = Math.min(Date.now() + (step.timeoutMs ?? 5_000), deadline);
         for (;;) {
-          const hit = (await listRequests(page)).find(row => row.id > net.after && row.url.includes(step.urlContains) && (!step.method || row.method.toUpperCase() === step.method) && (row.status !== null || row.failure));
+          const hit = (await listRequests(page)).find(row => row.id > net.after && !net.matched.has(row.id) && row.url.includes(step.urlContains) && (!step.method || row.method.toUpperCase() === step.method) && (row.status !== null || row.failure));
           if (hit) {
-            net.after = hit.id;
+            net.matched.add(hit.id);
             const summary = { id: hit.id, method: hit.method, url: hit.url, status: hit.status, ...(hit.durationMs === undefined ? {} : { durationMs: hit.durationMs }) };
             if (hit.failure) return { ok: false, reason: `Request ${hit.id} ${hit.method} ${hit.url} failed: ${hit.failure}` };
             if (step.status !== undefined && hit.status !== step.status) return { ok: false, reason: `Request ${hit.id} ${hit.method} ${hit.url} returned ${hit.status}, expected ${step.status}` };
             return { ok: true, detail: summary };
           }
           if (Date.now() >= stop) return { ok: false, reason: `No ${step.method ? `${step.method} ` : ''}request containing "${step.urlContains}" completed within the timeout` };
-          await new Promise(resolve => setTimeout(resolve, step.intervalMs ?? 100));
+          await new Promise(resolve => setTimeout(resolve, Math.min(step.intervalMs ?? 100, stop - Date.now())));
         }
       }
       if (step.do === 'assert') {
@@ -599,7 +600,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       return step.ifPresent ? { ok: true, skipped: true, reason: clicked.reason ?? 'Not clickable' } : { ok: false, reason: clicked.reason ?? 'Not clickable' };
     };
     server.registerTool('cocos_run_steps', {
-      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request whose URL contains a string, optionally a method and exact status, completes after the flow started or the previous wait_network; needs --allow-browser-data; top level only), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only; it comes back as an image content block, and the step value\'s image field is the 1-based number of that block), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
+      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request sent after the flow started, whose URL contains a string, optionally with a method and exact status, completes; each request satisfies only one wait_network; needs --allow-browser-data; top level only), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only; it comes back as an image content block, and the step value\'s image field is the 1-based number of that block), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
       inputSchema: obj({ pageUrl, steps: z.array(stepSchema).min(1).max(20), totalTimeoutMs: z.number().int().min(1_000).max(120_000).optional() }),
       annotations: realInput,
     }, async input => {
@@ -607,7 +608,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         const page = await browser.page(input.pageUrl);
         const needsData = input.steps.some(step => step.do === 'wait_network' || step.do === 'assert_no_errors');
         if (needsData && !options.allowBrowserData) throw new InspectorError('BROWSER_DATA_DISABLED', 'wait_network and assert_no_errors read browser data: start the server with --allow-browser-data');
-        const net: NetCursor = { after: 0, errors: 0 };
+        const net: NetCursor = { after: 0, matched: new Set(), errors: 0 };
         if (input.steps.some(step => step.do === 'assert_no_errors')) {
           if (!web) throw new InspectorError('BROWSER_DATA_DISABLED', 'assert_no_errors reads the browser console: it is not available for native runtimes');
           net.errors = ((await consoleMessages(page, { types: ['error', 'pageerror'], limit: 1 })) as { matched: number }).matched;

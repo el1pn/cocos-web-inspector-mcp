@@ -1009,6 +1009,140 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
   }
 });
 
+test('live Chromium network tools never hang on unanswered requests or unfinished bodies', { timeout: 90_000 }, async t => {
+  // /hold stays unanswered until released, /partial sends half a body and never ends, /reset drops the connection.
+  const held = new Map<string, () => void>();
+  const httpServer = createHttpServer((request, response) => {
+    const path = request.url ?? '/';
+    if (path.startsWith('/hold')) { held.set(path, () => response.end('released')); return; }
+    if (path.startsWith('/partial')) { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"a":'); return; }
+    if (path.startsWith('/reset')) { request.socket.destroy(); return; }
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<p>ok</p>');
+  });
+  const pageUrl = `http://127.0.0.1:${await listen(httpServer)}/`;
+  const cdpPort = await reservePort();
+  const profileRoot = await mkdtemp(join(tmpdir(), 'cocos-web-inspector-net-'));
+  let launched: { browser: Browser; context: BrowserContext } | undefined;
+  const browserConnection = new BrowserConnection(`http://127.0.0.1:${cdpPort}`);
+  const server = createServer(browserConnection, { allowRuntimeMutation: true, allowBrowserData: true });
+  const client = new Client({ name: 'integration-test-network', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const sleep = (ms: number) => new Promise(resolveWait => setTimeout(resolveWait, ms));
+  // The client timeout turns a hung tool into a failure instead of a stalled run.
+  const timed = async (name: string, args: Record<string, unknown>, limitMs: number): Promise<Record<string, any>> => {
+    const started = Date.now();
+    const result = await client.callTool({ name, arguments: args }, undefined, { timeout: limitMs });
+    assert.ok(Date.now() - started < limitMs, `${name} took ${Date.now() - started} ms`);
+    return structured(result);
+  };
+  const list = async (urlContains: string): Promise<Array<Record<string, any>>> => (await timed('cocos_network_requests', { urlContains }, 4_000)).requests;
+  const waitStep = (urlContains: string, timeoutMs = 1_000) => ({ do: 'wait_network', urlContains, timeoutMs });
+  const flow = (steps: unknown[], extra: Record<string, unknown> = {}, limitMs = 8_000) => timed('cocos_run_steps', { steps, ...extra }, limitMs);
+
+  try {
+    launched = await launchBrowser(cdpPort, profileRoot);
+    const page = launched.context.pages()[0] ?? await launched.context.newPage();
+    await page.goto(pageUrl);
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    await list('nothing'); // attach the server so it records what follows
+    const fire = async (path: string) => {
+      await page.evaluate(url => { void fetch(url).then(response => response.text()).catch(() => undefined); }, path);
+      await sleep(300);
+    };
+    const fireLater = (paths: string[], ms: number) => page.evaluate(({ paths, ms }) => { setTimeout(() => { for (const url of paths) void fetch(url).catch(() => undefined); }, ms); }, { paths, ms });
+    const release = async (path: string) => {
+      for (let attempt = 0; attempt < 100 && !held.has(path); attempt++) await sleep(50);
+      assert.ok(held.has(path), `${path} never reached the server`);
+      held.get(path)!();
+    };
+
+    await t.test('a response that arrived before the first listing has its status', async () => {
+      await fire('/early');
+      assert.deepEqual((await list('/early')).map(row => row.status), [200]);
+    });
+
+    await t.test('an unanswered request is pending, not a failure, and blocks nothing', async () => {
+      await page.goto(pageUrl);
+      await fire('/hold?never');
+      const rows = await list('/hold?never');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.status, null);
+      assert.equal(rows[0]!.failure, undefined);
+      assert.equal((await timed('cocos_network_requests', { urlContains: '/hold?never', failedOnly: true }, 4_000)).requests.length, 0);
+      assert.equal((await flow([waitStep('/nomatch')], {}, 4_000)).completed, false);
+      assert.equal((await flow([waitStep('/nomatch', 30_000)], { totalTimeoutMs: 1_000 }, 4_000)).completed, false);
+      const longPoll = await flow([{ ...waitStep('/nomatch'), intervalMs: 2_000 }], {}, 4_000);
+      assert.ok(longPoll.steps[0].ms < 1_800, `the poll sleep overran timeoutMs: ${longPoll.steps[0].ms} ms`);
+      const detail = await timed('cocos_network_request', { id: rows[0]!.id, includeBody: true }, 4_000);
+      assert.equal(detail.status, undefined);
+      assert.equal(detail.responseBody, undefined);
+      assert.ok(detail.requestHeaders);
+      // Sent during the wait: it is newer than the flow baseline, matches the URL, and still must not count.
+      await fireLater(['/hold?during'], 500);
+      const during = await flow([waitStep('/hold?during', 2_000)], {}, 6_000);
+      assert.equal(during.completed, false);
+      assert.match(during.steps[0].reason, /No request containing "\/hold\?during" completed/);
+    });
+
+    await t.test('a request pending across a reload', async () => {
+      await page.goto(pageUrl);
+      await fire('/hold?reload');
+      await page.reload();
+      assert.equal((await list('/hold?reload')).length, 1);
+      assert.equal((await flow([waitStep('/nomatch')], {}, 4_000)).completed, false);
+    });
+
+    await t.test('an unfinished body reads as BODY_PENDING', async () => {
+      await page.goto(pageUrl);
+      await fire('/partial');
+      const rows = await list('/partial');
+      assert.equal(rows[0]!.status, 200);
+      const detail = await timed('cocos_network_request', { id: rows[0]!.id, includeBody: true }, 8_000);
+      assert.deepEqual(detail.responseBody, { unavailable: 'BODY_PENDING' });
+      assert.equal(detail.status, 200);
+      assert.equal((await flow([waitStep('/nomatch')], {}, 4_000)).completed, false);
+    });
+
+    await t.test('requests completing out of order each match one wait_network', async () => {
+      await page.goto(pageUrl);
+      await fireLater(['/hold?order=a', '/hold?order=b'], 700);
+      const running = flow([waitStep('order=b', 5_000), waitStep('order=a', 5_000), waitStep('order=', 1_000)], {}, 12_000);
+      await release('/hold?order=b');
+      await sleep(500);
+      await release('/hold?order=a');
+      const result = await running;
+      assert.equal(result.steps[0].ok, true, JSON.stringify(result));
+      assert.equal(result.steps[1].ok, true, JSON.stringify(result));
+      assert.ok(result.steps[1].value.id < result.steps[0].value.id, 'ids follow request order');
+      assert.equal(result.failedAt, 2, 'neither request is matched twice');
+    });
+
+    await t.test('a pending request shows its status once the response arrives', async () => {
+      await page.goto(pageUrl);
+      await fire('/hold?later');
+      const before = await list('/hold?later');
+      assert.equal(before[0]!.status, null);
+      await release('/hold?later');
+      await sleep(500);
+      const after = await list('/hold?later');
+      assert.deepEqual(after.map(row => [row.id, row.status]), [[before[0]!.id, 200]]);
+    });
+
+    await t.test('a dropped connection is still a failure', async () => {
+      await page.goto(pageUrl);
+      await fire('/reset');
+      const rows = (await timed('cocos_network_requests', { urlContains: '/reset', failedOnly: true }, 4_000)).requests;
+      assert.ok(rows.length >= 1 && rows[0].failure, JSON.stringify(rows));
+    });
+  } finally {
+    await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);
+    httpServer.closeAllConnections();
+    await closeServer(httpServer).catch(() => undefined);
+    await rm(profileRoot, { recursive: true, force: true });
+  }
+});
+
 // The 2.x engine is not redistributable (its shipped license forbids it), so it is supplied locally: COCOS_2X_ENGINE, or the copy inside an installed Creator 2.4.15.
 const engine2x = process.env.COCOS_2X_ENGINE || 'C:/ProgramData/cocos/editors/Creator/2.4.15/resources/engine/bin/.cache/web-mobile/cocos2d-js-min.js';
 const engine2xFound = await stat(engine2x).then(info => info.isFile(), () => false);
