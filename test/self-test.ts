@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1596,6 +1596,177 @@ test('native network capture records XHR and WebSocket traffic and keeps the gam
   }
 });
 
+test('native network get says capture only just started on the first call', async () => {
+  const realFetch = globalThis.fetch;
+  const previousSocket = (globalThis as any).WebSocket;
+  delete (globalThis as any).__cocosWebInspectorNetwork;
+  globalThis.fetch = (async () => new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]))) as unknown as typeof fetch;
+  try {
+    const page = await new NativeConnection('http://127.0.0.1:43086', 1_000, async (_url, expression) => (0, eval)(expression)).page();
+    await assert.rejects(() => nativeNetworkRequest(page, 1, false), { code: 'REQUEST_NOT_FOUND', message: /capture started with this call.*including failed requests.*send traffic, then list again/ });
+    await assert.rejects(() => nativeNetworkRequest(page, 1, false), { code: 'REQUEST_NOT_FOUND', message: 'Request 1 not found; list requests again, older entries are dropped' });
+  } finally {
+    globalThis.fetch = realFetch;
+    (globalThis as any).WebSocket = previousSocket;
+    delete (globalThis as any).__cocosWebInspectorNetwork;
+  }
+});
+
+test('native network polls stop at the step and flow budgets and close the hung socket', async () => {
+  const real = { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, timeout: AbortSignal.timeout, path: process.env.PATH };
+  // How many /json/list calls and inspector evaluations answer before the fake game stops answering.
+  let lists = Infinity;
+  let answers = Infinity;
+  let refuse = false;
+  let drop = false;
+  let sockets: FakeSocket[] = [];
+  const limits: number[] = [];
+  class FakeSocket {
+    closed = false;
+    onopen?: () => void;
+    onerror?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() { sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+    send() {
+      if (answers-- > 0) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: 1, result: { result: { value: { installedAt: 0, installedNow: false, entries: [] } } } }) }));
+      else if (drop) queueMicrotask(() => this.onerror?.());
+    }
+    close() { this.closed = true; }
+  }
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    if (lists-- > 0) return new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]));
+    if (refuse) throw new Error('connect ECONNREFUSED');
+    return new Promise((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+  }) as typeof fetch;
+  AbortSignal.timeout = ms => { limits.push(ms); return real.timeout.call(AbortSignal, ms); };
+  // The refused case tries to restore the adb forward; it must not reach a real device.
+  process.env.PATH = '';
+  // AbortSignal.timeout does not keep the process alive on its own.
+  const alive = setInterval(() => {}, 1_000);
+  const flow = async (connectionTimeout: number, arguments_: Record<string, unknown>, tool = 'cocos_run_steps') => {
+    const server = createServer(new NativeConnection('http://127.0.0.1:43086', connectionTimeout), { allowRuntimeMutation: true, allowBrowserData: true, native: true });
+    const client = new Client({ name: 'self-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    sockets = [];
+    const started = Date.now();
+    try {
+      const result = await client.callTool({ name: tool, arguments: arguments_ }) as any;
+      return { result, ms: Date.now() - started };
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  };
+  const wait = { steps: [{ do: 'wait_network', urlContains: '/spin', timeoutMs: 200 }] };
+  const timedOut = 'No request containing "/spin" completed within the timeout';
+  try {
+    answers = 1;
+    const hungSocket = await flow(10_000, wait);
+    assert.equal(hungSocket.result.structuredContent.steps[0].reason, timedOut);
+    assert.ok(hungSocket.ms < 5_000, `${hungSocket.ms} ms`);
+    assert.equal(sockets.length, 2);
+    assert.ok(sockets[1]!.closed, 'the hung socket is closed');
+
+    answers = Infinity;
+    lists = 1;
+    const hungList = await flow(10_000, wait);
+    assert.equal(hungList.result.structuredContent.steps[0].reason, timedOut);
+    assert.ok(hungList.ms < 5_000, `${hungList.ms} ms`);
+
+    // A real failure near the deadline is not reported as a timeout.
+    lists = 1;
+    refuse = true;
+    assert.match((await flow(10_000, wait)).result.structuredContent.steps[0].reason, /^CDP_UNAVAILABLE: Unable to reach the native inspector.*ECONNREFUSED/);
+    lists = Infinity;
+    refuse = false;
+    answers = 1;
+    drop = true;
+    assert.equal((await flow(10_000, wait)).result.structuredContent.steps[0].reason, 'CDP_UNAVAILABLE: Native inspector connection failed');
+    drop = false;
+    // The connection's own limit, shorter than the step budget, stays an error.
+    answers = 1;
+    assert.equal((await flow(200, { steps: [{ ...wait.steps[0], timeoutMs: 5_000 }] })).result.structuredContent.steps[0].reason, 'CDP_UNAVAILABLE: Native inspector did not answer in time');
+
+    answers = 0;
+    const baseline = await flow(10_000, { ...wait, totalTimeoutMs: 1_000 });
+    assert.equal(baseline.result.isError, true);
+    assert.equal(baseline.result.structuredContent.code, 'CDP_UNAVAILABLE');
+    assert.ok(baseline.ms < 5_000, `${baseline.ms} ms`);
+    assert.ok(sockets[0]!.closed);
+    lists = 0;
+    const baselineList = await flow(10_000, { ...wait, totalTimeoutMs: 1_000 });
+    assert.equal(baselineList.result.structuredContent.code, 'CDP_UNAVAILABLE');
+    assert.ok(baselineList.ms < 5_000, `${baselineList.ms} ms`);
+
+    // Without a budget both limits are the defaults.
+    lists = Infinity;
+    answers = 0;
+    limits.length = 0;
+    const unbudgeted = await flow(1_500, {}, 'cocos_network_requests');
+    assert.equal(unbudgeted.result.structuredContent.message, 'Native inspector did not answer in time');
+    assert.ok(unbudgeted.ms >= 1_400, `${unbudgeted.ms} ms`);
+    assert.deepEqual(limits, [10_000]);
+  } finally {
+    clearInterval(alive);
+    globalThis.fetch = real.fetch;
+    globalThis.WebSocket = real.WebSocket;
+    AbortSignal.timeout = real.timeout;
+    process.env.PATH = real.path;
+  }
+});
+
+test('native adb forward restore stays inside the budget and keeps the connection error', { skip: process.platform === 'win32' && 'the fake adb is a shell script' }, async () => {
+  const real = { fetch: globalThis.fetch, path: process.env.PATH };
+  const dir = mkdtempSync(join(tmpdir(), 'fake-adb-'));
+  const adb = join(dir, 'adb');
+  const calls = join(dir, 'calls');
+  const fakeAdb = (body: string) => writeFileSync(adb, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  // Baseline /json/list answers, the first poll is refused, and a retry after the restore never answers.
+  let lists = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    lists++;
+    if (lists === 1) return new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]));
+    if (lists === 2) throw new Error('connect ECONNREFUSED');
+    return new Promise((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+  }) as typeof fetch;
+  // Only the fake adb is reachable, never a real device.
+  process.env.PATH = dir;
+  // AbortSignal.timeout does not keep the process alive on its own.
+  const alive = setInterval(() => {}, 1_000);
+  const server = createServer(new NativeConnection('http://127.0.0.1:43086', 10_000, async () => ({ installedAt: 0, installedNow: false, entries: [] })), { allowRuntimeMutation: true, allowBrowserData: true, native: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const wait = async (timeoutMs: number) => {
+    lists = 0;
+    const started = Date.now();
+    const result = await client.callTool({ name: 'cocos_run_steps', arguments: { steps: [{ do: 'wait_network', urlContains: '/spin', timeoutMs }] } }) as any;
+    return { reason: result.structuredContent.steps[0].reason as string, ms: Date.now() - started };
+  };
+  const unreachable = /^CDP_UNAVAILABLE: Unable to reach the native inspector.*ECONNREFUSED/;
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    // exec, so killing the script also closes its pipes.
+    fakeAdb('exec /bin/sleep 4');
+    const slow = await wait(200);
+    assert.match(slow.reason, unreachable);
+    assert.ok(slow.ms < 3_000, `${slow.ms} ms`);
+
+    // The restore succeeds, then the retry uses up the rest of the budget.
+    fakeAdb(`echo "$1" >> '${calls}'\n[ "$1" = logcat ] && echo 'js_app.html?v8only=true&ws=127.0.0.1:43086/abc'\nexit 0`);
+    const spent = await wait(2_000);
+    assert.match(spent.reason, unreachable);
+    assert.equal(readFileSync(calls, 'utf8'), 'logcat\nforward\n');
+    assert.equal(lists, 3);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+    clearInterval(alive);
+    globalThis.fetch = real.fetch;
+    process.env.PATH = real.path;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('launch tools register only with a launcher and refuse unowned pages', async () => {
   const browser = new BrowserConnection('http://127.0.0.1:9222');
   const names = async (options: Parameters<typeof createServer>[1]) => {
@@ -1705,6 +1876,45 @@ test('MCP cocos_run_steps runs a flow, skips optional nodes, and stops at the fi
     }
     const tool = (await client.listTools()).tools.find(candidate => candidate.name === 'cocos_run_steps');
     assert.deepEqual(tool?.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
+test('MCP waits stop at their timeout even when intervalMs is longer', async () => {
+  let polls = 0;
+  let readyAt = Infinity;
+  const page: any = {
+    url: () => 'http://localhost:3000',
+    evaluate: async (_fn: unknown, request: any) => {
+      if (request.action === 'findNode') return { matches: request.path === '/Late' && ++polls >= readyAt ? [{ uuid: 'late', activeInHierarchy: true }] : request.path === '/Label' ? [{ uuid: 'label', activeInHierarchy: true }] : [] };
+      if (request.action === 'getProperties') return { properties: { string: ++polls >= readyAt ? 'ready' : 'idle' } };
+      throw new Error(`unexpected ${request.action}`);
+    },
+  };
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const timed = async (name: string, arguments_: Record<string, unknown>, ready = Infinity, limit = 1_000) => {
+    polls = 0;
+    readyAt = ready;
+    const started = Date.now();
+    const result = (await client.callTool({ name, arguments: arguments_ }) as any).structuredContent;
+    const ms = Date.now() - started;
+    assert.ok(ms < limit, `${name} took ${ms} ms`);
+    return result;
+  };
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const property = { path: '/Label', key: 'string', equals: 'ready', timeoutMs: 200, intervalMs: 5_000 };
+    assert.equal((await timed('cocos_wait_for_property', property)).matched, false);
+    assert.deepEqual(await timed('cocos_wait_for_property', property, 2), { matched: true, key: 'string', value: 'ready', polls: 2 });
+    const wait = { steps: [{ do: 'wait', path: '/Late', until: 'exists', timeoutMs: 200, intervalMs: 2_000 }] };
+    assert.match((await timed('cocos_run_steps', wait)).steps[0].reason, /Timed out waiting until exists/);
+    assert.equal((await timed('cocos_run_steps', wait, 2)).completed, true);
+    // totalTimeoutMs ends the wait too.
+    const total = { steps: [{ ...wait.steps[0], timeoutMs: 30_000 }], totalTimeoutMs: 1_000 };
+    assert.match((await timed('cocos_run_steps', total, Infinity, 1_800)).steps[0].reason, /Timed out waiting until exists/);
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
   }
