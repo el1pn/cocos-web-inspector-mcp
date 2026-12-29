@@ -7,7 +7,7 @@ All notable changes are documented here.
 ### Fixed
 
 - `cocos_wait_for_property` and the `wait` and `wait_property` steps no longer sleep past their timeout when `intervalMs` is longer than the time left; they poll once more at the deadline.
-- On native builds, a `wait_network` step no longer waits up to 60 s for an inspector that stops answering: each poll is limited to what is left of the step (at least 1 s), and the first read of the request list to `totalTimeoutMs`, which now includes it.
+- On native builds, a `wait_network` step no longer waits up to 60 s for an inspector that stops answering: each poll is limited to what is left of the step (at least 1 s), and the first read of the request list to the first `wait_network` step's timeout (at least 1 s, never above `totalTimeoutMs`). That read now counts against `totalTimeoutMs`.
 - On native builds, `cocos_network_request` says when capture only started with that call, so earlier traffic, including failed requests, cannot be shown. Both network tool descriptions state that requests which failed before capture started cannot be recovered.
 
 ## 2.8.1

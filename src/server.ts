@@ -628,7 +628,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         const totalTimeoutMs = input.totalTimeoutMs ?? 60_000;
         const deadline = Date.now() + totalTimeoutMs;
         // Take the cursor before the first step so the request a click fires is already newer than it.
-        if (input.steps.some(step => step.do === 'wait_network')) net.after = (await listRequests(page, totalTimeoutMs)).reduce((max, row) => Math.max(max, row.id), 0);
+        const firstWait = input.steps.find(step => step.do === 'wait_network');
+        // The first read is part of the first wait: a silent inspector must not hold a short step for the whole flow budget. Floor as for the polls.
+        if (firstWait) net.after = (await listRequests(page, Math.min(Math.max(firstWait.timeoutMs ?? 5_000, 1_000), totalTimeoutMs))).reduce((max, row) => Math.max(max, row.id), 0);
         const results: Array<Record<string, unknown>> = [];
         const images: ImageBlock[] = [];
         let failedAt: number | undefined;

@@ -1698,6 +1698,12 @@ test('native network polls stop at the step and flow budgets and close the hung 
     const baselineList = await flow(10_000, { ...wait, totalTimeoutMs: 1_000 });
     assert.equal(baselineList.result.structuredContent.code, 'CDP_UNAVAILABLE');
     assert.ok(baselineList.ms < 5_000, `${baselineList.ms} ms`);
+    // Without totalTimeoutMs the first wait_network timeout still bounds the baseline read.
+    lists = Infinity;
+    const baselineStep = await flow(10_000, wait);
+    assert.equal(baselineStep.result.structuredContent.code, 'CDP_UNAVAILABLE');
+    assert.ok(baselineStep.ms < 5_000, `${baselineStep.ms} ms`);
+    assert.ok(sockets[0]!.closed);
 
     // Without a budget both limits are the defaults.
     lists = Infinity;
