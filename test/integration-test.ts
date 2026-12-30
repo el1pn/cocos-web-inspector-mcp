@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
@@ -214,6 +214,56 @@ test('production fixture checksum and live Cocos canaries pass', { timeout: 90_0
     await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);
     await closeServer(fixtureServer).catch(() => undefined);
     await rm(profileRoot, { recursive: true, force: true });
+  }
+});
+
+test('live Chromium saves a screenshot baseline and reports a moved node', { timeout: 90_000 }, async () => {
+  const fixtureServer = createFixtureServer(resolve('test/fixtures/cocos-3.8.8'));
+  const pageUrl = `http://127.0.0.1:${await listen(fixtureServer)}/`;
+  const cdpPort = await reservePort();
+  const root = await mkdtemp(join(tmpdir(), 'cocos-web-inspector-baseline-'));
+  const baselineDir = join(root, 'baselines');
+  await mkdir(baselineDir);
+  let launched: { browser: Browser; context: BrowserContext } | undefined;
+  const browserConnection = new BrowserConnection(`http://127.0.0.1:${cdpPort}`);
+  const server = createServer(browserConnection, { allowRuntimeMutation: true, baselineDir });
+  const client = new Client({ name: 'baseline-integration-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    launched = await launchBrowser(cdpPort, join(root, 'profile'));
+    const page = launched.context.pages()[0] ?? await launched.context.newPage();
+    await page.goto(pageUrl);
+    await waitForFixture(page);
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    // The debug build's stats overlay changes every few frames, even on a paused game.
+    await call(client, 'cocos_show_stats', { pageUrl, visible: false });
+    await call(client, 'cocos_pause', { pageUrl });
+    const path = '/InspectorTest/Canvas/Panel';
+    const uuid = (await call(client, 'cocos_find_node', { pageUrl, path })).matches[0].uuid as string;
+    const saved = await call(client, 'cocos_save_baseline', { pageUrl, name: 'start' });
+    assert.equal(saved.saved, true, JSON.stringify(saved));
+    assert.equal(saved.file, `start.web-${process.platform}.png`);
+    const same = await call(client, 'cocos_compare_screenshot', { pageUrl, name: 'start' });
+    assert.deepEqual([same.passed, same.diffPixels], [true, 0], JSON.stringify(same));
+
+    const before = (await call(client, 'cocos_get_node_bounds', { pageUrl, uuid })).clippedViewport;
+    const { before: transform } = await call(client, 'cocos_set_transform', { pageUrl, uuid, position: { x: 0, y: 0, z: 0 } });
+    await call(client, 'cocos_set_transform', { pageUrl, uuid, position: { ...transform.position, x: transform.position.x + 40 } });
+    const failed = await client.callTool({ name: 'cocos_compare_screenshot', arguments: { pageUrl, name: 'start', timeoutMs: 500 } }) as any;
+    const moved = JSON.parse(failed.content[0].text);
+    assert.equal(moved.passed, false, failed.content[0].text);
+    assert.ok(moved.diffPixels > 0 && moved.diffBounds.width > 0, failed.content[0].text);
+    assert.deepEqual(failed.content.map((block: any) => block.type), ['text', 'image', 'image']);
+    // Where the panel was, and where it is now.
+    const masked = await call(client, 'cocos_compare_screenshot', { pageUrl, name: 'start', masks: [before, { uuid }] });
+    assert.deepEqual([masked.passed, masked.maskedPixels > 0], [true, true], JSON.stringify(masked));
+    const flow = await client.callTool({ name: 'cocos_run_steps', arguments: { pageUrl, evidence: true, steps: [{ do: 'assert_screenshot', name: 'start', timeoutMs: 500 }] } }) as any;
+    assert.equal(JSON.parse(flow.content[0].text).steps[0].value.image, 1, flow.content[0].text);
+    assert.equal(flow.content.length, 3);
+  } finally {
+    await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);
+    await closeServer(fixtureServer).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
   }
 });
 

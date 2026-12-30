@@ -5,7 +5,7 @@ import { ChromeLauncher } from './chrome.js';
 import { NativeConnection } from './native.js';
 import { createServer } from './server.js';
 
-function optionsFromArgs(args: string[]): { endpoint: string; nativeEndpoint: string | undefined; allowRuntimeMutation: boolean; allowBrowserData: boolean; allowWebPages: boolean; allowMethodCall: boolean; allowRecording: boolean; allowLaunch: boolean; explicitEndpoint: boolean; logFile: string | undefined } {
+function optionsFromArgs(args: string[]): { endpoint: string; nativeEndpoint: string | undefined; allowRuntimeMutation: boolean; allowBrowserData: boolean; allowWebPages: boolean; allowMethodCall: boolean; allowRecording: boolean; allowLaunch: boolean; explicitEndpoint: boolean; logFile: string | undefined; baselineDir: string | undefined } {
   let endpoint = process.env.COCOS_CDP_ENDPOINT ?? 'http://127.0.0.1:9222';
   let nativeEndpoint: string | undefined;
   let allowRuntimeMutation = false;
@@ -15,6 +15,7 @@ function optionsFromArgs(args: string[]): { endpoint: string; nativeEndpoint: st
   let allowRecording = false;
   let allowLaunch = false;
   let logFile: string | undefined;
+  let baselineDir: string | undefined;
   let explicitEndpoint = !!process.env.COCOS_CDP_ENDPOINT;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
@@ -47,6 +48,11 @@ function optionsFromArgs(args: string[]): { endpoint: string; nativeEndpoint: st
       if (!logFile) throw new Error('--log-file requires a value');
       continue;
     }
+    if (arg === '--baseline-dir') {
+      baselineDir = args[++index];
+      if (!baselineDir) throw new Error('--baseline-dir requires a value');
+      continue;
+    }
     if (arg === '--cdp-endpoint') {
       const value = args[++index];
       if (!value) throw new Error('--cdp-endpoint requires a value');
@@ -61,7 +67,7 @@ function optionsFromArgs(args: string[]): { endpoint: string; nativeEndpoint: st
     }
     if (arg.startsWith('-')) throw new Error(`Unknown argument: ${arg}`);
   }
-  return { endpoint, nativeEndpoint, allowRuntimeMutation, allowBrowserData, allowWebPages, allowMethodCall, allowRecording, allowLaunch, explicitEndpoint, logFile };
+  return { endpoint, nativeEndpoint, allowRuntimeMutation, allowBrowserData, allowWebPages, allowMethodCall, allowRecording, allowLaunch, explicitEndpoint, logFile, baselineDir };
 }
 
 async function main(): Promise<void> {
@@ -72,7 +78,7 @@ async function main(): Promise<void> {
   if (options.allowWebPages && options.nativeEndpoint) throw new Error('--allow-web-pages cannot be combined with --native-endpoint');
   const browser = options.nativeEndpoint ? new NativeConnection(options.nativeEndpoint) : new BrowserConnection(options.endpoint);
   const launcher = options.allowLaunch && browser instanceof BrowserConnection ? new ChromeLauncher(options.explicitEndpoint ? options.endpoint : undefined, browser) : undefined;
-  const server = createServer(browser, { allowRuntimeMutation: options.allowRuntimeMutation, allowBrowserData: options.allowBrowserData, allowWebPages: options.allowWebPages, allowMethodCall: options.allowMethodCall, allowRecording: options.allowRecording, ...(launcher && { launcher }), ...(options.logFile && { logFile: options.logFile }), native: !!options.nativeEndpoint });
+  const server = createServer(browser, { allowRuntimeMutation: options.allowRuntimeMutation, allowBrowserData: options.allowBrowserData, allowWebPages: options.allowWebPages, allowMethodCall: options.allowMethodCall, allowRecording: options.allowRecording, ...(launcher && { launcher }), ...(options.logFile && { logFile: options.logFile }), ...(options.baselineDir && { baselineDir: options.baselineDir }), native: !!options.nativeEndpoint });
   let closing = false;
   const close = async () => {
     if (closing) return;

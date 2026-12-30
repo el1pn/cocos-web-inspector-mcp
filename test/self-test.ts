@@ -15,6 +15,7 @@ import { documentRequestId, networkRequest, networkRequests, recordedSockets, re
 import { BudgetExpired, cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, nativeSocketFrames, parseCocosLogcat } from '../src/native.js';
 import { createServer } from '../src/server.js';
 import { ChromeLauncher } from '../src/chrome.js';
+import './baseline-test.js';
 import './emulation-test.js';
 
 function fakeBrowser(pageUrl = 'http://localhost:3000') {

@@ -381,6 +381,10 @@ It registers only with `--allow-method-call`, separate from the mutation and bro
 - `cocos_event_trace` (debugger mode): bounded `Node.prototype.emit` counts per event and node.
 - Verified on an Android emulator debug build; native lacks draw statistics.
 
+## Phase 8g — Screenshot baselines — Complete
+
+`--baseline-dir` adds `cocos_save_baseline`, `cocos_compare_screenshot`, and the `assert_screenshot` step, with masks, on web and native. Not planned: anti-aliasing detection and resizing before comparison; add them only if real baselines prove unstable.
+
 ## Not planned: scripted flows
 
 A `cocos_run_flow` tool that runs a fixed list of steps was considered and dropped. Agents calling tools one by one adapt to unexpected popups and server errors, and repeatable smoke flows belong in the game's own test suite. Path targets removed most of the round-trip cost that motivated it.

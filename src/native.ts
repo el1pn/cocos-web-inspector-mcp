@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { crc32, deflateSync, gunzipSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import type { Page } from 'playwright-core';
 import { type Clip, fitsImage, nodeCenter, runBridge, visibleClip } from './bridge.js';
 import { InspectorError, validateLocalUrl } from './browser.js';
+import { fitImage, type Image } from './png.js';
 import { redactFrame, redactText, redactUrl, requestDetail, selectRequests, type SocketFrame } from './browser-data.js';
 
 type Evaluate = (webSocketUrl: string, expression: string, timeout: number, budgeted?: boolean) => Promise<unknown>;
@@ -162,50 +163,40 @@ export async function nativeCaptureScreen(_page: Page, maxBytes: number, end?: n
   return cropPng(await screencap(end), { x: 0, y: 0, width: Infinity, height: Infinity }, maxBytes, [1, 2, 3, 4, 6, 8, 12, 16]);
 }
 
-/** Crops a raw screencap to the clip and encodes an RGB PNG, sampling every n-th pixel until it fits the response. */
-export function cropPng(raw: Buffer, clip: Clip, maxBytes?: number, steps = [1, 2, 3, 4, 6, 8]): unknown {
-  if (raw.length < 12) return { captured: false, reason: 'SCREENCAP_FAILED' };
+/** The pixels of a raw screencap inside the clip, opaque: RGBX screenshots leave the fourth byte undefined. */
+export function cropPixels(raw: Buffer, clip: Clip): Image | { reason: string } {
+  if (raw.length < 12) return { reason: 'SCREENCAP_FAILED' };
   const screenWidth = raw.readUInt32LE(0);
   const screenHeight = raw.readUInt32LE(4);
   const header = raw.length - screenWidth * screenHeight * 4;
   // 1 is RGBA_8888 and 2 is RGBX_8888; other formats are not 4 bytes per pixel.
-  if (![1, 2].includes(raw.readUInt32LE(8)) || (header !== 12 && header !== 16)) return { captured: false, reason: 'UNSUPPORTED_PIXEL_FORMAT' };
+  if (![1, 2].includes(raw.readUInt32LE(8)) || (header !== 12 && header !== 16)) return { reason: 'UNSUPPORTED_PIXEL_FORMAT' };
   // ponytail: viewport pixels equal screen pixels only for a full-screen game, as for adb taps; add the window offset for windowed apps.
   const left = Math.max(0, Math.floor(clip.x));
   const top = Math.max(0, Math.floor(clip.y));
   const right = Math.min(screenWidth, Math.ceil(clip.x + clip.width));
   const bottom = Math.min(screenHeight, Math.ceil(clip.y + clip.height));
-  if (right <= left || bottom <= top) return { captured: false, reason: 'OUTSIDE_VIEWPORT' };
-  // ponytail: nearest-pixel sampling keeps this dependency-free; box filtering would read text better when downscaled.
-  for (const step of steps) {
-    const width = Math.ceil((right - left) / step);
-    const height = Math.ceil((bottom - top) / step);
-    const rows = Buffer.alloc((width * 3 + 1) * height);
-    for (let y = 0; y < height; y++) {
-      const out = y * (width * 3 + 1) + 1;
-      const source = header + ((top + y * step) * screenWidth + left) * 4;
-      for (let x = 0; x < width; x++) raw.copy(rows, out + x * 3, source + x * step * 4, source + x * step * 4 + 3);
-    }
-    const data = png(width, height, rows).toString('base64');
-    if (fitsImage(data, maxBytes)) return { captured: true, mimeType: 'image/png', data, width: right - left, height: bottom - top, ...(step > 1 ? { scale: 1 / step } : {}) };
+  if (right <= left || bottom <= top) return { reason: 'OUTSIDE_VIEWPORT' };
+  const width = right - left;
+  const height = bottom - top;
+  const data = Buffer.alloc(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const source = header + ((top + y) * screenWidth + left) * 4;
+    raw.copy(data, y * width * 4, source, source + width * 4);
   }
-  return { captured: false, reason: 'RESPONSE_LIMIT' };
+  for (let alpha = 3; alpha < data.length; alpha += 4) data[alpha] = 255;
+  return { width, height, data };
 }
 
-function png(width: number, height: number, rows: Buffer): Buffer {
-  const chunk = (type: string, body: Buffer) => {
-    const head = Buffer.alloc(8);
-    head.writeUInt32BE(body.length, 0);
-    head.write(type, 4, 'ascii');
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(body, crc32(type)), 0);
-    return Buffer.concat([head, body, crc]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr.set([8, 2, 0, 0, 0], 8); // 8-bit RGB, no interlace
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(rows, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
+/** Crops a raw screencap to the clip and encodes an RGB PNG, sampled down until it fits the response. */
+export function cropPng(raw: Buffer, clip: Clip, maxBytes?: number, steps = [1, 2, 3, 4, 6, 8]): unknown {
+  const image = cropPixels(raw, clip);
+  return 'reason' in image ? { captured: false, reason: image.reason } : fitImage(image, data => fitsImage(data, maxBytes), steps);
+}
+
+/** Full-resolution device pixels inside the clip, for baseline comparison. */
+export async function nativeImage(clip: Clip, end?: number): Promise<Image | { reason: string }> {
+  return cropPixels(await screencap(end), clip);
 }
 
 // The app's own process, from its files directory, so logs of other Cocos apps on the device never mix in.
