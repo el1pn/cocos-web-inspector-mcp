@@ -7,6 +7,7 @@ All notable changes are documented here.
 ### Added
 
 - `cocos_list_interactables` (web and native) lists the `Button`, `Toggle`, `EditBox`, and `Slider` nodes a tap can reach, with their label and viewport tap point, and counts the rejected ones by reason. An `EditBox` reports its placeholder only. `ScrollView`, `PageView`, and custom listeners are not covered.
+- `cocos_run_steps` has two new steps. `wait_for` waits until any or all of up to 5 node, property, or network conditions match. `wait_stable` waits until finite animations and tweens, scene loads, and, with `--allow-browser-data`, pending requests stay quiet for `quietMs`; it lists what it could not check, which includes running tweens on 3.7.4 and 3.8.3.
 
 ## 2.8.2
 

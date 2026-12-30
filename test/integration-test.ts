@@ -761,6 +761,34 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.ok(animations.counts.tweenActions >= 1);
     await page.evaluate(() => (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('TweenProbe').destroy());
 
+    // wait_stable: a real finite tween holds it; repeatForever does not, alone or after another step (a huge finite repeat).
+    await page.evaluate(() => {
+      const { cc } = globalThis as any;
+      const canvas = cc.director.getScene().getChildByName('Canvas');
+      const probe = (name: string) => { const node = new cc.Node(name); canvas.addChild(node); return node; };
+      cc.tween(probe('SettleProbe')).to(1.5, { scale: new cc.Vec3(2, 2, 2) }).start();
+      cc.tween(probe('SpinProbe')).by(0.2, { angle: 90 }).repeatForever().start();
+      cc.tween(probe('LateSpinProbe')).delay(0.1).by(0.2, { angle: 90 }).repeatForever().start();
+    });
+    const settled = await call(client, 'cocos_run_steps', { pageUrl, steps: [
+      { do: 'wait_stable', quietMs: 300, timeoutMs: 8_000 },
+      { do: 'wait_for', mode: 'all', conditions: [{ on: 'node', path: '/InspectorTest/Canvas/SettleProbe', until: 'active' }, { on: 'node', path: '/InspectorTest/Canvas/Missing', until: 'gone' }] },
+    ] });
+    assert.equal(settled.completed, true, JSON.stringify(settled));
+    // Tween action fields are verified on 3.8.8 only; older builds must say so instead of guessing.
+    if (version === '3.8.8') {
+      assert.ok(settled.steps[0].ms >= 700, `the finite tween did not hold wait_stable: ${settled.steps[0].ms} ms`);
+      assert.equal(settled.steps[0].value.looping, 2, JSON.stringify(settled));
+      assert.deepEqual(settled.steps[0].value.checked, ['scene', 'sceneLoading', 'animations', 'tweens', 'network'], JSON.stringify(settled));
+    } else {
+      assert.deepEqual(settled.steps[0].value.notChecked, ['tweens: unknown action shape'], JSON.stringify(settled));
+    }
+    assert.equal(settled.steps[1].value.matched.length, 2);
+    await page.evaluate(() => {
+      const canvas = (globalThis as any).cc.director.getScene().getChildByName('Canvas');
+      for (const name of ['SettleProbe', 'SpinProbe', 'LateSpinProbe']) canvas.getChildByName(name).destroy();
+    });
+
     // Frame profile samples real frames.
     const profile = await call(client, 'cocos_frame_profile', { pageUrl, frames: 20, timeoutMs: 8_000 });
     assert.ok(profile.sampled >= 5, JSON.stringify(profile));
@@ -1029,6 +1057,8 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     if (path.startsWith('/hold')) { held.set(path, () => response.end('released')); return; }
     if (path.startsWith('/partial')) { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"a":'); return; }
     if (path.startsWith('/reset')) { request.socket.destroy(); return; }
+    if (path.startsWith('/redirect')) { response.writeHead(302, { location: '/nocontent' }).end(); return; }
+    if (path.startsWith('/nocontent')) { response.writeHead(204).end(); return; }
     if (path.startsWith('/missing')) { response.writeHead(404).end(); return; }
     if (path.startsWith('/api/')) { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"level":7}'); return; }
     response.writeHead(200, { 'content-type': 'text/html' });
@@ -1097,6 +1127,33 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
       const during = await flow([waitStep('/hold?during', 2_000)], {}, 6_000);
       assert.equal(during.completed, false);
       assert.match(during.steps[0].reason, /No request containing "\/hold\?during" completed/);
+    });
+
+    await t.test('wait_stable is held by a request hung since before the flow, unless ignored', async () => {
+      await page.goto(pageUrl);
+      await fire('/hold?stable');
+      // This page is not a game: a minimal runtime is enough for the network half of wait_stable.
+      const installRuntime = () => page.evaluate(() => { (globalThis as any).cc = { ENGINE_VERSION: '3.8.8', director: { getScene: () => ({ uuid: 'scene' }), isPaused: () => false, _loadingScene: '' } }; });
+      await installRuntime();
+      // A history push keeps the document, so its requests still count.
+      await page.evaluate(() => history.pushState(null, '', location.href));
+      const stable = { do: 'wait_stable', quietMs: 200, timeoutMs: 1_000 };
+      const blocked = await flow([stable], {}, 4_000);
+      assert.equal(blocked.completed, false);
+      assert.match(blocked.steps[0].reason, /pending request\(s\): .*\/hold\?/);
+      const ignored = await flow([{ ...stable, ignoreUrl: '/hold' }], {}, 4_000);
+      assert.equal(ignored.completed, true, JSON.stringify(ignored));
+      // A redirected navigation that ends in 204 keeps the old document, and its requests, alive.
+      const stayed = page.waitForResponse(response => response.status() === 204);
+      await page.evaluate(() => { location.href = '/redirect'; });
+      await stayed;
+      const kept = await flow([stable], {}, 4_000);
+      assert.match(kept.steps[0].reason ?? '', /pending request\(s\): .*\/hold\?stable/, JSON.stringify(kept));
+      // Chrome reports nothing more for requests of a replaced document, so a reload must release them.
+      await page.reload();
+      await installRuntime();
+      const reloaded = await flow([stable], {}, 4_000);
+      assert.equal(reloaded.completed, true, JSON.stringify(reloaded));
     });
 
     await t.test('a request pending across a reload', async () => {

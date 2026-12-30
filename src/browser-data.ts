@@ -175,6 +175,23 @@ async function recordedRequests(page: Page): Promise<Request[]> {
   return [...seen];
 }
 
+/** Id of the request that loaded the current main-frame document, or 0. Chrome never finishes or fails an older document's requests. */
+export async function documentRequestId(page: Page): Promise<number> {
+  let current = 0;
+  for (const request of await recordedRequests(page)) {
+    // Number every request in order before comparing: ids are assigned on first use.
+    const id = idOf(request);
+    // A redirect hop or a 204/205 leaves the old document in place.
+    // ponytail: a download navigation does too and would release its pending requests; check Content-Disposition if a game downloads by navigating.
+    if (!request.isNavigationRequest() || request.redirectedTo()) continue;
+    const status = request.existingResponse()?.status();
+    if (status === undefined || status === 204 || status === 205) continue;
+    // frame() throws for a navigation whose frame does not exist yet, which is never the main frame.
+    try { if (request.frame() === page.mainFrame()) current = id; } catch { continue; }
+  }
+  return current;
+}
+
 export async function networkRequests(page: Page, options: RequestFilter): Promise<unknown> {
   const rows = (await recordedRequests(page)).map(request => {
     const response = request.existingResponse();

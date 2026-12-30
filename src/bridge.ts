@@ -32,6 +32,7 @@ export type BridgeRequest =
   | { action: 'explainVisibility'; uuid: string }
   | { action: 'explainLayout'; uuid: string }
   | { action: 'animationReport'; limit?: number | undefined }
+  | { action: 'activity' }
   | { action: 'frameProfile'; frames?: number | undefined; timeoutMs?: number | undefined }
   | { action: 'eventTrace'; durationMs?: number | undefined; limit?: number | undefined }
   | { action: 'timeScale'; scale?: number | undefined }
@@ -462,7 +463,7 @@ export function inspectCocos(request: BridgeRequest): unknown {
   if (!cc || !/^[23]\./.test(version)) throw new Error('Cocos Creator 2.x/3.x runtime not found');
   const is2 = version.startsWith('2.');
   // ponytail: 2.x supports the read-only core only; add an action here once its 2.x mapping is verified against a 2.x fixture.
-  if (is2 && !['runtimeInfo', 'runtimeDiagnostics', 'sceneTree', 'findNode', 'getNode', 'getNodeBounds', 'nodeInputPoint', 'listInteractables', 'selectEditBox', 'getComponents', 'getProperties', 'highlightNode', 'pause', 'resume', 'stepFrame', 'showStats', 'setNodeActive', 'setTransform', 'snapshotSubtree', 'timeScale', 'setProperty', 'callMethod', 'pickAt', 'selection', 'semanticSnapshot', 'explainClick', 'listenerReport', 'eventTrace', 'frameProfile', 'animationReport', 'dynamicAtlas', 'assetReport', 'explainVisibility', 'explainLayout'].includes(request.action)) throw new Error(`Unsupported on Cocos 2.x: ${request.action}`);
+  if (is2 && !['runtimeInfo', 'runtimeDiagnostics', 'sceneTree', 'findNode', 'getNode', 'getNodeBounds', 'nodeInputPoint', 'listInteractables', 'selectEditBox', 'getComponents', 'getProperties', 'highlightNode', 'pause', 'resume', 'stepFrame', 'showStats', 'setNodeActive', 'setTransform', 'snapshotSubtree', 'timeScale', 'setProperty', 'callMethod', 'pickAt', 'selection', 'semanticSnapshot', 'explainClick', 'listenerReport', 'eventTrace', 'frameProfile', 'animationReport', 'activity', 'dynamicAtlas', 'assetReport', 'explainVisibility', 'explainLayout'].includes(request.action)) throw new Error(`Unsupported on Cocos 2.x: ${request.action}`);
   const scene = cc.director?.getScene?.();
   if (!scene) throw new Error(`Active Cocos scene not found (${cc.director ? 'director has no scene yet' : 'no director'}); the game may still be booting or loading a scene, retry shortly: cocos_wait_for_property keeps polling until the scene and node exist, or repeat cocos_find_node`);
 
@@ -2265,6 +2266,81 @@ export function inspectCocos(request: BridgeRequest): unknown {
       explanations,
       viewport: bounds.available ? bounds.viewport : { reason: bounds.reason },
       componentTypes: own.slice(0, 50).map(componentName),
+    };
+  }
+
+  if (request.action === 'activity') {
+    // What wait_stable waits on. ponytail: reads AnimationState and tween action fields by data property, verified on 3.8.8;
+    // anything else is listed as unrecognized instead of guessed. A category prefix before ':' marks it not fully checked.
+    const unrecognized = new Set<string>();
+    let animations = 0;
+    let tweens = 0;
+    let looping = 0;
+    // Tween.repeatForever after other steps builds Repeat(action, Number.MAX_SAFE_INTEGER): finite on paper, so
+    // anything longer than about three years (or that many repeats) is endless.
+    const endless = 1e8;
+    const traversal = walk(node => {
+      for (const component of components(node)) {
+        const type = componentName(component);
+        if (type.endsWith('AnimationController')) { unrecognized.add('animations: AnimationController state machine'); continue; }
+        const states = dataProperty(component, '_nameToState');
+        if (states === undefined && type !== 'Animation' && type !== 'SkeletalAnimation') continue;
+        if (is2 || !states || typeof states !== 'object') { unrecognized.add(is2 ? 'animations: 2.x Animation component' : 'animations: Animation component without readable states'); continue; }
+        for (const state of Object.values(states) as any[]) {
+          const playing = dataProperty(state, '_isPlaying');
+          const paused = dataProperty(state, '_isPaused');
+          const speed = dataProperty(state, '_speed');
+          const repeats = dataProperty(state, '_repeatCount');
+          if (playing === false || paused === true || speed === 0) continue;
+          if (playing !== true || paused !== false || typeof speed !== 'number' || typeof repeats !== 'number' || Number.isNaN(repeats)) unrecognized.add('animations: unknown animation state shape');
+          else if (repeats < endless) animations++;
+          else looping++;
+        }
+      }
+    });
+    if (traversal.truncated) unrecognized.add('animations: scene walk truncated, not fully checked');
+    if (is2) {
+      const hash = dataProperty(cc.director?.getActionManager?.() ?? {}, '_hashTargets');
+      if (!hash || typeof hash !== 'object') unrecognized.add('tweens: action manager not found');
+      else if (Object.keys(hash).length) unrecognized.add('tweens: 2.x running actions');
+    } else {
+      const systems = dataProperty(cc.director ?? {}, '_systems');
+      const system = Array.isArray(systems) ? systems.find(candidate => candidate && dataProperty(candidate, 'actionMgr')) : undefined;
+      const hash = dataProperty(dataProperty(system ?? {}, 'actionMgr') ?? {}, '_hashTargets');
+      if (!(hash instanceof Map)) unrecognized.add('tweens: tween action manager not found');
+      else {
+        let seen = 0;
+        all: for (const element of hash.values()) {
+          if (++seen > 5_000) break;
+          const paused = dataProperty(element ?? {}, 'paused');
+          const actions = dataProperty(element ?? {}, 'actions');
+          if (paused === true) continue;
+          if (paused !== false || !Array.isArray(actions)) { unrecognized.add('tweens: unknown tween target shape'); continue; }
+          for (const action of actions) {
+            if (++seen > 5_000) break all;
+            if (!action) continue;
+            const stopped = dataProperty(action, '_paused');
+            const duration = dataProperty(action, '_duration');
+            if (stopped === true || dataProperty(action, '_speed') === 0) continue;
+            if (stopped !== false || typeof duration !== 'number' || Number.isNaN(duration)) unrecognized.add('tweens: unknown action shape');
+            else if (duration < endless) tweens++;
+            else looping++;
+          }
+        }
+        if (seen > 5_000) unrecognized.add('tweens: too many actions, not fully checked');
+      }
+    }
+    const loading = dataProperty(cc.director, '_loadingScene');
+    if (typeof loading !== 'string') unrecognized.add('sceneLoading: director._loadingScene not found');
+    return {
+      version,
+      sceneUuid: String(scene.uuid ?? ''),
+      paused: typeof cc.director.isPaused === 'function' && Boolean(cc.director.isPaused()),
+      loadingScene: typeof loading === 'string' ? loading.slice(0, 200) : '',
+      animations,
+      tweens,
+      looping,
+      unrecognized: [...unrecognized],
     };
   }
 

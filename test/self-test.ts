@@ -2569,3 +2569,234 @@ test('cocos_run_steps is registered only with runtime mutation', async () => {
     await Promise.allSettled([client.close(), server.close()]);
   }
 });
+
+// A fake game that the real in-page bridge runs against, so wait_for and wait_stable are exercised end to end over MCP.
+async function withSettleGame(flags: Record<string, boolean>, work: (game: any) => Promise<void>) {
+  const node = (name: string, components: unknown[] = []) => ({ uuid: `id-${name}`, name, active: true, activeInHierarchy: true, children: [] as any[], components });
+  const label = { uuid: 'label-1', __classname__: 'cc.Label', enabled: true, string: 'ready' };
+  const scene = node('Scene');
+  scene.children.push(node('Score', [label]));
+  const tweens = new Map<object, { paused: boolean; actions: any[] }>();
+  const state = { scene: scene as any, paused: false };
+  const director: any = { getScene: () => state.scene, isPaused: () => state.paused, _loadingScene: '', _systems: [{ actionMgr: { _hashTargets: tweens } }] };
+  const previous = (globalThis as any).cc;
+  (globalThis as any).cc = { ENGINE_VERSION: '3.8.8', director };
+  const requests: any[] = [];
+  let listener: ((request: unknown) => void) | undefined;
+  const request = (path: string, status: number | null = 200, failure?: string) => {
+    const made = {
+      status, url: () => `http://localhost${path}`, method: () => 'GET', resourceType: () => 'xhr', isNavigationRequest: () => false,
+      existingResponse: () => made.status === null ? null : { status: () => made.status },
+      failure: () => failure ? { errorText: failure } : null,
+      timing: () => ({ responseEnd: made.status === null ? -1 : 12 }),
+    };
+    return made;
+  };
+  const send = (...added: ReturnType<typeof request>[]) => { for (const one of added) { requests.push(one); listener?.(one); } };
+  const page: any = { url: () => 'http://localhost:3000', on: (_event: string, added: (request: unknown) => void) => { listener = added; }, requests: async () => requests, evaluate: async (fn: (request: unknown) => unknown, input: unknown) => fn(input) };
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, ...flags });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const later = (ms: number, change: () => void) => setTimeout(change, ms);
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const call = async (steps: unknown[]) => client.callTool({ name: 'cocos_run_steps', arguments: { steps } }) as Promise<any>;
+    await work({
+      scene, label, tweens, state, director, node, request, send, later, call,
+      run: async (...steps: unknown[]) => (await call(steps)).structuredContent,
+      action: (duration: number, extra: Record<string, unknown> = {}) => ({ _duration: duration, _paused: false, _speed: 1, ...extra }),
+    });
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+    (globalThis as any).cc = previous;
+  }
+}
+
+test('MCP wait_for matches any or all conditions, all in the same poll', () => withSettleGame({ allowBrowserData: true }, async ({ scene, node, later, run, call }) => {
+  const score = { on: 'property', path: '/Scene/Score', componentType: 'Label', key: 'string', equals: 'ready' };
+  const popup = { on: 'node', path: '/Scene/Popup', until: 'exists' };
+  const any = await run({ do: 'wait_for', mode: 'any', conditions: [popup, score], timeoutMs: 500 });
+  assert.equal(any.completed, true, JSON.stringify(any));
+  assert.deepEqual(any.steps[0].value, { matched: [{ index: 1, value: 'ready' }] });
+
+  later(150, () => scene.children.push(node('Popup')));
+  const all = await run({ do: 'wait_for', mode: 'all', conditions: [popup, score], timeoutMs: 2_000 });
+  assert.equal(all.completed, true, JSON.stringify(all));
+  assert.deepEqual(all.steps[0].value, { matched: [{ index: 0 }, { index: 1, value: 'ready' }] });
+
+  // The two nodes are never active at once, although each is active at some poll.
+  const left = node('Left');
+  const right = node('Right');
+  right.activeInHierarchy = false;
+  scene.children.push(left, right);
+  const flip = setInterval(() => { left.activeInHierarchy = !left.activeInHierarchy; right.activeInHierarchy = !left.activeInHierarchy; }, 70);
+  try {
+    const never = await run({ do: 'wait_for', mode: 'all', conditions: [{ on: 'node', path: '/Scene/Left', until: 'active' }, { on: 'node', path: '/Scene/Right', until: 'active' }], timeoutMs: 500, intervalMs: 50 });
+    assert.equal(never.completed, false, JSON.stringify(never));
+    assert.equal(never.steps[0].value.matched.length, 1);
+    assert.equal(never.steps[0].value.missing.length, 1);
+  } finally {
+    clearInterval(flip);
+  }
+
+  // A missing node never matches, not even notEquals.
+  const absent = await run({ do: 'wait_for', mode: 'any', conditions: [{ on: 'property', path: '/Scene/Nope', key: 'string', notEquals: 'x' }], timeoutMs: 150 });
+  assert.equal(absent.completed, false);
+  assert.match(absent.steps[0].reason, /matched \[\], missing \[0\]; last read: Node not found/);
+
+  for (const step of [
+    { do: 'wait_for', mode: 'any', conditions: [] },
+    { do: 'wait_for', mode: 'any', conditions: Array(6).fill(popup) },
+    { do: 'wait_for', mode: 'some', conditions: [popup] },
+    { do: 'wait_for', mode: 'any', conditions: [{ ...popup, uuid: 'x' }] },
+    { do: 'wait_for', mode: 'any', conditions: [{ ...popup, timeoutMs: 100 }] },
+    { do: 'wait_for', mode: 'any', conditions: [{ on: 'property', path: '/Scene/Score', key: 'string' }] },
+    { do: 'wait_for', mode: 'any', conditions: [{ on: 'network' }] },
+    { do: 'wait_stable', quietMs: 1 },
+    { do: 'wait_stable', ignoreUrl: 'x'.repeat(501) },
+  ]) assert.equal((await call([step])).isError, true, JSON.stringify(step));
+}));
+
+test('MCP wait_for network conditions take one request each and report failed ones', () => withSettleGame({ allowBrowserData: true }, async ({ request, send, later, run }) => {
+  const api = (status?: number) => ({ on: 'network', urlContains: '/api', ...(status ? { status } : {}) });
+  send(request('/api/old'));
+  later(100, () => send(request('/api/one')));
+  const short = await run({ do: 'wait_for', mode: 'all', conditions: [api(), api()], timeoutMs: 500 });
+  assert.equal(short.completed, false, 'one request cannot satisfy two conditions');
+  assert.match(short.steps[0].reason, /matched \[0\], missing \[1\]/);
+  assert.match(short.steps[0].value.matched[0].value.url, /\/api\/one$/);
+
+  later(100, () => send(request('/api/a'), request('/api/b')));
+  const both = await run({ do: 'wait_for', mode: 'all', conditions: [api(), api()], timeoutMs: 2_000 }, { do: 'wait_network', urlContains: '/api', timeoutMs: 150 });
+  assert.equal(both.steps[0].ok, true, JSON.stringify(both));
+  assert.notEqual(both.steps[0].value.matched[0].value.id, both.steps[0].value.matched[1].value.id);
+  assert.equal(both.failedAt, 1, 'a later wait_network cannot reuse them');
+
+  later(100, () => send(request('/api/denied', 403), request('/api/broken', null, 'net::ERR_FAILED')));
+  const bad = await run({ do: 'wait_for', mode: 'all', conditions: [{ on: 'node', path: '/Scene/Score', until: 'exists' }, api(200)], timeoutMs: 500 });
+  assert.equal(bad.completed, false);
+  assert.match(bad.steps[0].reason, /matched \[0\], missing \[1\]; .*\/api\/denied returned 403, expected 200; .*\/api\/broken failed: net::ERR_FAILED/);
+  assert.equal(bad.steps[0].value.failed.length, 2);
+  assert.deepEqual(bad.steps[0].value.missing, [1]);
+}));
+
+test('MCP wait_for in repeat sets the request baseline, and network conditions need browser data', async () => {
+  const waits = { do: 'wait_for', mode: 'any', conditions: [{ on: 'network', urlContains: '/api' }], timeoutMs: 300 };
+  const repeat = { do: 'repeat', times: 1, steps: [waits] };
+  await withSettleGame({ allowBrowserData: true }, async ({ request, send, later, run }) => {
+    send(request('/api/before'));
+    const stale = await run(repeat);
+    assert.equal(stale.completed, false, 'a request from before the flow never counts');
+    assert.match(stale.steps[0].reason, /repeat 1\/1 step 0 \(wait_for\): Timed out/);
+    later(100, () => send(request('/api/after')));
+    assert.equal((await run(repeat)).completed, true);
+  });
+  await withSettleGame({}, async ({ call, run }) => {
+    for (const step of [waits, repeat]) assert.equal((await call([step])).structuredContent.code, 'BROWSER_DATA_DISABLED');
+    assert.equal((await run({ do: 'wait_for', mode: 'any', conditions: [{ on: 'node', path: '/Scene/Score', until: 'exists' }] })).completed, true);
+    const stable = await run({ do: 'repeat', times: 1, steps: [{ do: 'wait_stable', quietMs: 100, timeoutMs: 1_000 }] }, { do: 'wait_stable', quietMs: 100 });
+    assert.equal(stable.completed, true, JSON.stringify(stable));
+    assert.deepEqual(stable.steps[1].value, { checked: ['scene', 'sceneLoading', 'animations', 'tweens'], notChecked: ['network: needs --allow-browser-data'], looping: 0 });
+  });
+});
+
+test('MCP wait_for does not count an unready scene as gone or hidden', () => withSettleGame({}, async ({ scene, state, later, run }) => {
+  state.scene = null;
+  const gone = [{ on: 'node', path: '/Scene/Popup', until: 'gone' }];
+  const blocked = await run({ do: 'wait_for', mode: 'any', conditions: gone, timeoutMs: 200 });
+  assert.equal(blocked.completed, false);
+  assert.match(blocked.steps[0].reason, /last read: Active Cocos scene not found/);
+  assert.match((await run({ do: 'wait_for', mode: 'any', conditions: [{ ...gone[0], until: 'hidden' }], timeoutMs: 200 })).steps[0].reason, /missing \[0\]/);
+  later(150, () => { state.scene = scene; });
+  const ready = await run({ do: 'wait_for', mode: 'any', conditions: gone, timeoutMs: 2_000 });
+  assert.equal(ready.completed, true, JSON.stringify(ready));
+  assert.ok(ready.steps[0].ms >= 100);
+}));
+
+test('MCP wait_stable waits out finite tweens and animations but not endless or paused ones', () => withSettleGame({}, async ({ scene, tweens, state, director, node, later, run, action }) => {
+  const stable = { do: 'wait_stable', quietMs: 200, timeoutMs: 600 };
+  tweens.set({}, { paused: false, actions: [action(Infinity), action(1.5 * Number.MAX_SAFE_INTEGER), action(1, { _paused: true }), action(1, { _speed: 0 })] });
+  tweens.set({}, { paused: true, actions: [action(1)] });
+  const playing = (extra: Record<string, unknown>) => ({ _isPlaying: true, _isPaused: false, _speed: 1, _repeatCount: 1, ...extra });
+  const states: Record<string, unknown> = { loop: playing({ _repeatCount: Infinity }), paused: playing({ _isPaused: true }), still: playing({ _speed: 0 }), stopped: playing({ _isPlaying: false }) };
+  scene.children.push(node('Hero', [{ uuid: 'anim', __classname__: 'cc.Animation', _nameToState: states }]));
+  const calm = await run(stable);
+  assert.equal(calm.completed, true, JSON.stringify(calm));
+  assert.equal(calm.steps[0].value.looping, 3);
+  assert.deepEqual(calm.steps[0].value.notChecked, ['network: needs --allow-browser-data']);
+
+  const running = { paused: false, actions: [action(1)] };
+  tweens.set(scene, running);
+  states['attack'] = playing({});
+  const busy = await run(stable);
+  assert.equal(busy.completed, false);
+  assert.match(busy.steps[0].reason, /1 running animation\(s\); 1 running tween\(s\)/);
+
+  // The quiet period starts over after the last busy poll.
+  delete states['attack'];
+  later(300, () => tweens.delete(scene));
+  const settled = await run({ ...stable, timeoutMs: 3_000 });
+  assert.equal(settled.completed, true, JSON.stringify(settled));
+  assert.ok(settled.steps[0].ms >= 450, `${settled.steps[0].ms} ms`);
+
+  later(100, () => { director._loadingScene = 'Lobby'; });
+  later(350, () => { director._loadingScene = ''; });
+  assert.ok((await run({ ...stable, timeoutMs: 3_000 })).steps[0].ms >= 500);
+
+  later(150, () => { state.scene = { ...scene, uuid: 'id-next' }; });
+  const switched = await run({ ...stable, timeoutMs: 3_000 });
+  assert.equal(switched.completed, true);
+  assert.ok(switched.steps[0].ms >= 300, `${switched.steps[0].ms} ms`);
+
+  later(100, () => { state.scene = null; });
+  const unready = await run(stable);
+  assert.match(unready.steps[0].reason, /scene not ready \(Active Cocos scene not found/);
+
+  state.scene = scene;
+  state.paused = true;
+  const paused = await run({ ...stable, timeoutMs: 20_000 });
+  assert.match(paused.steps[0].reason, /director is paused/);
+  assert.ok(paused.steps[0].ms < 500);
+}));
+
+test('MCP wait_stable counts pending requests, including old ones, unless ignored', () => withSettleGame({ allowBrowserData: true }, async ({ request, send, later, run }) => {
+  const hung = request('/poll/long?token=abc', null);
+  send(hung, request('/api/done'), request('/api/reset', null, 'net::ERR_FAILED'));
+  const stable = { do: 'wait_stable', quietMs: 150, timeoutMs: 500 };
+  const blocked = await run(stable);
+  assert.equal(blocked.completed, false, 'a request hanging from before the flow still blocks');
+  assert.match(blocked.steps[0].reason, /1 pending request\(s\): GET http:\/\/localhost\/poll\/long/);
+  assert.doesNotMatch(JSON.stringify(blocked), /abc/);
+  const ignored = await run({ ...stable, ignoreUrl: '/poll/' });
+  assert.equal(ignored.completed, true, JSON.stringify(ignored));
+  assert.ok(ignored.steps[0].value.checked.includes('network'));
+  later(200, () => { hung.status = 200; });
+  const answered = await run({ ...stable, timeoutMs: 3_000 });
+  assert.equal(answered.completed, true, JSON.stringify(answered));
+  assert.ok(answered.steps[0].ms >= 300);
+}));
+
+test('MCP wait_stable lists what it cannot recognize instead of guessing', () => withSettleGame({}, async ({ scene, tweens, director, node, run }) => {
+  const stable = { do: 'wait_stable', quietMs: 100, timeoutMs: 1_000 };
+  scene.children.push(node('Odd', [{ uuid: 'anim', __classname__: 'cc.Animation' }]), node('Machine', [{ uuid: 'ctl', __classname__: 'cc.animation.AnimationController' }]));
+  tweens.set({}, { paused: false, actions: [{}] });
+  delete director._loadingScene;
+  const odd = await run(stable);
+  assert.equal(odd.completed, true, JSON.stringify(odd));
+  assert.deepEqual(odd.steps[0].value.checked, ['scene']);
+  assert.deepEqual(odd.steps[0].value.notChecked.map((item: string) => item.split(':')[0]).sort(), ['animations', 'animations', 'network', 'sceneLoading', 'tweens']);
+
+  director._systems = [];
+  assert.match((await run(stable)).steps[0].value.notChecked.join('|'), /tween action manager not found/);
+
+  // 2.x: nothing running is recognized; running actions and Animation components are not.
+  (globalThis as any).cc.ENGINE_VERSION = '2.4.15';
+  const actions: Record<string, unknown> = {};
+  director.getActionManager = () => ({ _hashTargets: actions });
+  director._loadingScene = '';
+  scene.children.length = 0;
+  assert.deepEqual((await run(stable)).steps[0].value.checked, ['scene', 'sceneLoading', 'animations', 'tweens']);
+  actions['1'] = {};
+  scene.children.push(node('Hero', [{ uuid: 'anim', __classname__: 'cc.Animation', _nameToState: {} }]));
+  assert.deepEqual((await run(stable)).steps[0].value.checked, ['scene', 'sceneLoading']);
+}));
