@@ -634,6 +634,236 @@ test('node input point intersects Mask bounds and validates irregular masks with
   }
 }));
 
+// A 3.x-shaped graph whose viewport pixels mirror world units (y flipped), so hit tests are plain rectangle checks.
+function withInteractables(run: (kit: any) => void): void {
+  class Canvas {
+    width = 1280; height = 720;
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; }
+  }
+  class Component { _enabled = true; get enabled(): boolean { throw new Error('getter ran'); } }
+  class UITransform extends Component {
+    _contentSize: { width: number; height: number };
+    anchorPoint = { x: 0.5, y: 0.5 };
+    constructor(private readonly owner: any, width: number, height: number) { super(); this._contentSize = { width, height }; }
+    get contentSize() { return this._contentSize; }
+    hitTest(point: { x: number; y: number }) {
+      return Math.abs(point.x - this.owner.worldPosition.x) <= this._contentSize.width / 2 && Math.abs(point.y - this.owner.worldPosition.y) <= this._contentSize.height / 2;
+    }
+  }
+  class Button extends Component { _interactable = true; get interactable(): boolean { throw new Error('getter ran'); } }
+  class Toggle extends Button {}
+  class Slider extends Component {}
+  class BlockInputEvents extends Component {}
+  class Label extends Component {
+    constructor(public _string: string) { super(); }
+    get string(): string { throw new Error('getter ran'); }
+  }
+  class EditBox extends Component {
+    _string = 'hunter2';
+    _inputFlag = 0;
+    _textLabel: Label | undefined;
+    _placeholderLabel: Label | undefined;
+    get string(): string { throw new Error('getter ran'); }
+    get placeholder(): string { throw new Error('getter ran'); }
+  }
+  let ids = 0;
+  const make = (name: string, x: number, y: number, components: any[] = [], options: { size?: [number, number]; listens?: boolean; children?: any[] } = {}) => {
+    const node: any = { uuid: `n${++ids}`, name, active: true, activeInHierarchy: true, worldPosition: { x, y }, parent: null, children: options.children ?? [] };
+    node.components = [new UITransform(node, ...options.size ?? [100, 40]), ...components];
+    if (options.listens ?? components.some(component => !(component instanceof Label))) node._eventProcessor = { _isEnabled: true, shouldHandleEventTouch: true };
+    for (const child of node.children) child.parent = node;
+    return node;
+  };
+  const scene: any = { uuid: 'scene', name: 'Scene', active: true, activeInHierarchy: true, components: [], children: [] };
+  const add = (...nodes: any[]) => { for (const node of nodes) { node.parent = scene; scene.children.push(node); } };
+  const cc: any = {
+    ENGINE_VERSION: '3.8.8', director: { getScene: () => scene }, game: { canvas: new Canvas() },
+    Vec2: class { constructor(public x: number, public y: number) {} },
+    view: { getVisibleSize: () => ({ width: 1280, height: 720 }), getVisibleOrigin: () => ({ x: 0, y: 0 }) },
+    Button, Toggle, Slider, EditBox, BlockInputEvents,
+  };
+  const globals = { cc, HTMLCanvasElement: Canvas, innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  try {
+    const list = (input: Record<string, unknown> = {}) => inspectCocos({ action: 'listInteractables', ...input }) as any;
+    run({ cc, scene, add, make, list, Button, Toggle, Slider, BlockInputEvents, Label, EditBox, Component });
+  } finally {
+    for (const key of Object.keys(globals)) {
+      const descriptor = previous[key];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+const names = (result: any) => result.nodes.map((node: any) => node.path.split('/').at(-1));
+
+test('list interactables returns reachable controls with type, label and tap point', () => withInteractables(({ add, make, list, Button, Toggle, Slider, Label, Component }) => {
+  class StartButton extends Button {}
+  class Sound extends Component {}
+  add(
+    make('Play', 100, 100, [new StartButton()], { children: [make('Caption', 100, 100, [new Label(' Play now ')])] }),
+    make('Music', 300, 100, [new Toggle(), new Sound()]),
+    make('Volume', 500, 100, [new Slider()]),
+    make('Plain', 700, 100, [new Label('not a control')]),
+  );
+  const result = list();
+  assert.deepEqual(result.nodes.map((node: any) => [node.path, node.type, node.text, node.point]), [
+    ['/Scene/Play', 'Button', 'Play now', { x: 100, y: 620 }],
+    ['/Scene/Music', 'Toggle', undefined, { x: 300, y: 620 }],
+    ['/Scene/Volume', 'Slider', undefined, { x: 500, y: 620 }],
+  ]);
+  assert.deepEqual([result.total, result.blocked, result.truncated, result.truncationReasons, result.version], [3, {}, false, [], '3.8.8']);
+}));
+
+test('list interactables counts why each other control is unreachable', () => withInteractables(({ cc, add, make, list, Button, Slider, BlockInputEvents, Component }) => {
+  const off = new Button(); off._enabled = false;
+  const grey = new Button(); grey._interactable = false;
+  const idle = new Slider(); idle._enabled = false;
+  const hidden = make('Hidden', 100, 100, [new Button()]); hidden.activeInHierarchy = false;
+  class Tap extends Component {}
+  add(
+    make('Disabled', 100, 300, [off], { listens: false }),
+    make('Grey', 300, 300, [grey]),
+    make('Idle', 500, 300, [idle], { listens: false }),
+    hidden,
+    make('Offscreen', 5_000, 300, [new Button()]),
+    make('Flat', 700, 300, [new Button()], { size: [0, 40] }),
+    make('Deaf', 900, 300, [new Button()], { listens: false }),
+    make('Covered', 100, 500, [new Button()]),
+    make('Cover', 100, 500, [new Tap()]),
+    make('Shielded', 300, 500, [new Button()]),
+    make('Shield', 300, 500, [new BlockInputEvents()]),
+  );
+  const result = list();
+  assert.deepEqual(result.nodes, []);
+  assert.equal(result.total, 0);
+  assert.deepEqual(result.blocked, { BUTTON_DISABLED: 1, BUTTON_NOT_INTERACTABLE: 1, COMPONENT_DISABLED: 1, INACTIVE: 1, OUTSIDE_VIEWPORT: 1, ZERO_SIZE: 1, NO_TOUCH_LISTENER: 1, COVERED_BY_OTHER_NODE: 1, BLOCKED_BY_BLOCK_INPUT_EVENTS: 1 });
+  cc.director.getScene().children.length = 0;
+  assert.deepEqual(list().blocked, {});
+}));
+
+test('list interactables lets a touch bubble from a descendant only past nodes that do not stop it', () => withInteractables(({ add, make, list, Button, Slider, EditBox, BlockInputEvents, Component }) => {
+  class Tap extends Component {}
+  const grey = () => Object.assign(new Button(), { _interactable: false });
+  const off = Object.assign(new BlockInputEvents(), { _enabled: false });
+  const parent = (name: string, x: number, child: any[], options = {}) => make(name, x, 100, [new Button()], { children: [make(`${name}Child`, x, 100, child, options)] });
+  add(
+    parent('Bubbles', 100, [new Tap()]),
+    parent('PastGrey', 250, [grey()]),
+    parent('PastOffBlocker', 400, [new Tap(), off]),
+    parent('UnderButton', 550, [new Button()]),
+    parent('UnderSlider', 700, [new Slider()]),
+    parent('UnderEditBox', 850, [new EditBox()]),
+    parent('UnderBlocker', 1_000, [new BlockInputEvents()]),
+    make('Deep', 1_150, 100, [new Button()], { children: [make('Middle', 1_150, 100, [new BlockInputEvents()], { size: [1, 1], listens: false, children: [make('Leaf', 1_150, 100, [new Tap()])] })] }),
+  );
+  const result = list();
+  assert.deepEqual(names(result), ['Bubbles', 'PastGrey', 'PastOffBlocker', 'UnderButtonChild', 'UnderSliderChild', 'UnderEditBoxChild']);
+  assert.deepEqual(result.blocked, { BUTTON_NOT_INTERACTABLE: 1, COVERED_BY_OTHER_NODE: 3, BLOCKED_BY_BLOCK_INPUT_EVENTS: 2 });
+}));
+
+test('list interactables never reports what was typed into an EditBox', () => withInteractables(({ cc, add, make, list, Button, Label, EditBox }) => {
+  const box = new EditBox();
+  const typed = new Label('hunter2');
+  const placeholder = new Label('Password');
+  box._textLabel = typed;
+  box._placeholderLabel = placeholder;
+  const field = make('Password', 100, 100, [box], { children: [make('TEXT_LABEL', 100, 100, [typed]), make('PLACEHOLDER_LABEL', 100, 100, [placeholder])] });
+  // A text label kept outside its box, a placeholder that is the text label, and a box under a labelless button.
+  const remote = new EditBox(); const mirror = new Label('hunter2'); remote._textLabel = mirror;
+  const shared = new EditBox(); const both = new Label('hunter2'); shared._textLabel = both; shared._placeholderLabel = both;
+  add(
+    field,
+    make('Mirror', 300, 100, [new Button()], { children: [make('Echo', 300, 100, [mirror])] }),
+    make('Remote', 500, 100, [remote]),
+    make('Shared', 700, 100, [shared]),
+    make('Wrap', 900, 100, [new Button()], { size: [200, 40], children: [make('Inner', 960, 100, [new EditBox()], { size: [20, 20], children: [make('TEXT_LABEL', 960, 100, [new Label('hunter2')])] })] }),
+  );
+  const result = list();
+  assert.deepEqual(result.nodes.map((node: any) => [node.path, node.type, node.text]), [
+    ['/Scene/Password', 'EditBox', 'Password'],
+    ['/Scene/Mirror', 'Button', undefined],
+    ['/Scene/Remote', 'EditBox', undefined],
+    ['/Scene/Shared', 'EditBox', undefined],
+    ['/Scene/Wrap', 'Button', undefined],
+    ['/Scene/Wrap/Inner', 'EditBox', undefined],
+  ]);
+  assert.equal(JSON.stringify(result).includes('hunter2'), false);
+  // Release builds may not export the class; the registered name still identifies it.
+  delete cc.EditBox;
+  (EditBox as any).__classname__ = 'cc.EditBox';
+  assert.equal(list().nodes[0].type, 'EditBox');
+  assert.equal(JSON.stringify(list()).includes('hunter2'), false);
+}));
+
+test('list interactables follows camera priority, filters by path, and bounds its output', () => withInteractables(({ cc, scene, add, make, list, Button, Label }) => {
+  const low = make('Low', 100, 100, [new Button()]);
+  const high = make('High', 100, 100, [new Button()]);
+  cc.director.root = { batcher2D: { getFirstRenderCamera: (node: any) => ({ priority: node === low ? 2 : 1 }) } };
+  add(low, high);
+  assert.deepEqual(names(list()), ['Low']);
+  scene.children.length = 0;
+  delete cc.director.root;
+  add(...Array.from({ length: 6 }, (_, index) => make('Same', 100 + index * 150, 300, [new Button()])), make('Other', 100, 600, [new Button()]));
+  const limited = list({ limit: 4, pathPrefix: '/Scene/Same' });
+  assert.deepEqual([limited.nodes.length, limited.total, limited.truncated, limited.truncationReasons], [4, 6, true, ['NODE_LIMIT']]);
+  assert.equal(new Set(limited.nodes.map((node: any) => node.uuid)).size, 4, 'uuid tells duplicate paths apart');
+  assert.equal(list({ limit: 6, pathPrefix: '/Scene/Same' }).truncated, false);
+  assert.equal(list({ pathPrefix: '/Nowhere' }).total, 0);
+  scene.children.length = 0;
+  add(...Array.from({ length: 200 }, (_, index) => make('"'.repeat(500) + index, 10 + index * 5, 100, [new Button()], { size: [4, 4], children: [make('Caption', 10 + index * 5, 100, [new Label('"'.repeat(2_000))])] })));
+  const big = list({ limit: 200 });
+  assert.equal(big.total, 200);
+  assert.ok(big.nodes.length > 0 && big.nodes.length < 200);
+  assert.equal(big.nodes[0].text.length, 200);
+  assert.deepEqual(big.truncationReasons, ['RESPONSE_LIMIT']);
+  assert.equal(fitsResponse(big), true);
+}));
+
+test('list interactables reads the 2.x backing fields', () => withInteractables(({ cc, scene }) => {
+  cc.ENGINE_VERSION = '2.4.15';
+  class Button { _enabled = true; _N$interactable = true; }
+  class EditBox { _enabled = true; _string = 'hunter2'; textLabel = { _string: 'hunter2' }; placeholderLabel: any; }
+  class Label { constructor(public _string: string) {} }
+  Object.assign(cc, { Button, EditBox });
+  const make = (name: string, x: number, components: any[]) => ({
+    uuid: name, name, active: true, activeInHierarchy: true, children: [] as any[], parent: scene, _components: components, _touchListener: {},
+    width: 100, height: 40, anchorX: 0.5, anchorY: 0.5, _contentSize: { width: 100, height: 40 },
+    convertToWorldSpaceAR: (point: { x: number; y: number }) => ({ x: x + point.x, y: 100 + point.y }),
+    _hitTest: (point: { x: number; y: number }) => Math.abs(point.x - x) <= 50 && Math.abs(point.y - 100) <= 20,
+  });
+  const grey = Object.assign(new Button(), { _N$interactable: false });
+  const box = new EditBox();
+  box.placeholderLabel = new Label('Name');
+  const input = make('Input', 500, [box]);
+  input.children.push({ ...make('TEXT_LABEL', 500, [new Label('hunter2')]), _touchListener: undefined, parent: input });
+  scene._components = [];
+  scene.children.push(make('Play', 100, [new Button()]), make('Grey', 300, [grey]), input);
+  const result = inspectCocos({ action: 'listInteractables' }) as any;
+  assert.deepEqual(result.nodes.map((node: any) => [node.uuid, node.type, node.text, node.point]), [['Play', 'Button', undefined, { x: 100, y: 620 }], ['Input', 'EditBox', 'Name', { x: 500, y: 620 }]]);
+  assert.deepEqual(result.blocked, { BUTTON_NOT_INTERACTABLE: 1 });
+}));
+
+test('MCP list interactables validates input and forwards it', async () => {
+  const requests: any[] = [];
+  const page: any = { url: () => 'http://localhost:3000', evaluate: async (_fn: unknown, request: any) => { requests.push(request); return { nodes: [] }; } };
+  const server = createServer({ page: async () => page, close: async () => {} } as any);
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const call = async (arguments_: Record<string, unknown>) => client.callTool({ name: 'cocos_list_interactables', arguments: arguments_ }) as Promise<any>;
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    assert.equal((await call({ pathPrefix: '', limit: 200 })).isError, undefined);
+    assert.deepEqual(requests, [{ action: 'listInteractables', pathPrefix: undefined, limit: 200 }]);
+    for (const arguments_ of [{ limit: 0 }, { limit: 201 }, { limit: 1.5 }, { limit: '5' }, { pathPrefix: 7 }, { path: '/a' }]) assert.equal((await call(arguments_)).isError, true, JSON.stringify(arguments_));
+    assert.equal(requests.length, 1);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
 test('method references reject truncated path and component lookups', () => withFakeCocos(() => {
   const scene = (globalThis as any).cc.director.getScene();
   scene.choose = () => { throw new Error('must not call'); };
@@ -1094,6 +1324,7 @@ test('MCP omits runtime mutation tools by default', async () => {
       'cocos_get_properties',
       'cocos_get_selection',
       'cocos_highlight_node',
+      'cocos_list_interactables',
       'cocos_list_pages',
       'cocos_listener_report',
       'cocos_observe_changes',
@@ -1428,7 +1659,7 @@ test('MCP in native mode omits tools that need a browser page', async () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     const names = (await client.listTools()).tools.map(tool => tool.name);
     for (const name of ['cocos_emulate_device', 'cocos_analyze_batches', 'cocos_highlight_node', 'cocos_get_selection', 'cocos_step_frame']) assert.equal(names.includes(name), false, name);
-    for (const name of ['cocos_capture_node', 'cocos_scene_tree', 'cocos_set_node_active', 'cocos_explain_click', 'cocos_explain_visibility', 'cocos_explain_layout', 'cocos_animation_report', 'cocos_frame_profile', 'cocos_event_trace', 'cocos_pause', 'cocos_click_node', 'cocos_drag_node', 'cocos_type_text', 'cocos_press_key', 'cocos_console_messages', 'cocos_network_requests', 'cocos_network_request', 'cocos_storage']) assert.ok(names.includes(name), name);
+    for (const name of ['cocos_capture_node', 'cocos_scene_tree', 'cocos_set_node_active', 'cocos_list_interactables', 'cocos_explain_click', 'cocos_explain_visibility', 'cocos_explain_layout', 'cocos_animation_report', 'cocos_frame_profile', 'cocos_event_trace', 'cocos_pause', 'cocos_click_node', 'cocos_drag_node', 'cocos_type_text', 'cocos_press_key', 'cocos_console_messages', 'cocos_network_requests', 'cocos_network_request', 'cocos_storage']) assert.ok(names.includes(name), name);
     assert.equal(names.includes('cocos_start_recording'), false);
   } finally {
     await Promise.allSettled([client.close(), server.close(), native.close()]);

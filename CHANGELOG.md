@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Added
+
+- `cocos_list_interactables` (web and native) lists the `Button`, `Toggle`, `EditBox`, and `Slider` nodes a tap can reach, with their label and viewport tap point, and counts the rejected ones by reason. An `EditBox` reports its placeholder only. `ScrollView`, `PageView`, and custom listeners are not covered.
+
 ## 2.8.2
 
 ### Fixed

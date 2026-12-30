@@ -627,7 +627,14 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     const togglePath = '/InspectorTest/Canvas/Panel/TestToggle';
     const toggleState = () => call(client, 'cocos_get_properties', { pageUrl, path: togglePath, componentType: 'Toggle', maxDepth: 0 }).then(result => result.properties.isChecked);
     const checkedBeforeExplain = await toggleState();
+    const interactables = () => call(client, 'cocos_list_interactables', { pageUrl, pathPrefix: '/InspectorTest/Canvas/Panel' });
+    const listed = await interactables();
+    const entry = (name: string) => listed.nodes.find((node: { path: string }) => node.path === `/InspectorTest/Canvas/Panel/${name}`);
+    assert.equal(entry('TestToggle')?.type, 'Toggle', JSON.stringify(listed));
+    assert.equal(entry('TestButton')?.type, 'Button', JSON.stringify(listed));
     const open = await call(client, 'cocos_explain_click', { pageUrl, path: togglePath });
+    assert.deepEqual(entry('TestToggle').point, open.point, 'the listed point is the one explain_click resolves');
+    assert.equal(await toggleState(), checkedBeforeExplain, 'list_interactables must not tap');
     assert.equal(open.clickable, true, JSON.stringify(open));
     assert.equal(open.claimedBy.path, '/InspectorTest/Canvas/Panel/TestToggle');
     assert.equal(await toggleState(), checkedBeforeExplain, 'explain_click must not tap');
@@ -644,12 +651,17 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.equal(blocked.clickable, false, JSON.stringify(blocked));
     assert.deepEqual(blocked.reasons, ['BLOCKED_BY_BLOCK_INPUT_EVENTS'], JSON.stringify(blocked));
     assert.equal(blocked.claimedBy.path, '/InspectorTest/Canvas/Panel/Shield');
+    const shielded = await interactables();
+    assert.deepEqual(shielded.nodes, [], JSON.stringify(shielded));
+    assert.equal(shielded.blocked.BLOCKED_BY_BLOCK_INPUT_EVENTS, listed.total, JSON.stringify(shielded));
     await page.evaluate(() => (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('Shield').destroy());
     const buttonPath = '/InspectorTest/Canvas/Panel/TestButton';
     const buttonComponent = (await call(client, 'cocos_get_components', { pageUrl, path: buttonPath })).components.find((item: { type: string }) => item.type === 'Button').uuid as string;
     await call(client, 'cocos_set_property', { pageUrl, path: buttonPath, componentUuid: buttonComponent, key: 'interactable', value: false }).catch(() => undefined);
     await page.evaluate(() => { (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('TestButton').getComponent('cc.Button').interactable = false; });
     assert.ok((await call(client, 'cocos_explain_click', { pageUrl, path: buttonPath })).reasons.includes('BUTTON_NOT_INTERACTABLE'));
+    const greyed = await interactables();
+    assert.deepEqual([greyed.total, greyed.blocked.BUTTON_NOT_INTERACTABLE], [listed.total - 1, 1], JSON.stringify(greyed));
     await page.evaluate(() => { (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('TestButton').getComponent('cc.Button').interactable = true; });
     const atPoint = await call(client, 'cocos_explain_click', { pageUrl, x: open.point.x, y: open.point.y });
     assert.equal(atPoint.claimedBy.path, open.claimedBy.path, 'a viewport point resolves the same claimer');
@@ -1281,6 +1293,8 @@ test('live Chromium inspects the Cocos 2.4.15 fixture through the read-only 2.x 
     assert.equal(click.clickable, true, JSON.stringify(click));
     assert.equal(click.claimedBy.name, 'PlayButton');
     const miss = await call(client, 'cocos_explain_click', { pageUrl, x: 1, y: 1 });
+    const controls = await call(client, 'cocos_list_interactables', { pageUrl });
+    assert.deepEqual(controls.nodes.map((node: any) => [node.uuid, node.type, node.point]), [[playButton.uuid, 'Button', click.point]], JSON.stringify(controls));
     assert.equal(miss.claimedBy, null, JSON.stringify(miss));
 
     const visibility = await call(client, 'cocos_explain_visibility', { pageUrl, uuid: playButton.uuid });

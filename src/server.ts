@@ -745,6 +745,12 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     ? execute({ action: 'explainClick', x: input.x, y: input.y }, input.pageUrl)
     : executeNode(input, uuid => ({ action: 'explainClick', uuid, x: input.x, y: input.y })));
 
+  server.registerTool('cocos_list_interactables', {
+    description: 'List the Button, Toggle, EditBox, and Slider nodes a tap can reach right now, each with uuid, path, type, visible text (EditBox: placeholder only, never typed content), and the viewport point to tap. total counts every reachable one; blocked counts the rejected ones by reason (use cocos_explain_click on a node to see why). Narrow with pathPrefix when truncated. ScrollView, PageView, and custom input listeners are not listed. Nothing is dispatched.',
+    inputSchema: obj({ pageUrl, pathPrefix: blank(z.string().min(1).max(10_000)), limit: z.number().int().min(1).max(200).optional() }),
+    annotations: readOnly,
+  }, input => execute({ action: 'listInteractables', pathPrefix: input.pathPrefix, limit: input.limit }, input.pageUrl));
+
   server.registerTool('cocos_listener_report', {
     description: 'Report scheduler timers, update callbacks, tweens, and director/game/view listeners that outlive their owner: those on destroyed or detached nodes and components, and unowned ones (arrow functions, bind(this), plain objects) the engine can never purge, grouped by event and name with counts. Compare two calls around opening and closing a popup; a growing count is a leak.',
     inputSchema: obj({ pageUrl, limit: z.number().int().min(1).max(500).optional() }),
