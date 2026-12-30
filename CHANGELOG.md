@@ -7,7 +7,14 @@ All notable changes are documented here.
 ### Added
 
 - `cocos_list_interactables` (web and native) lists the `Button`, `Toggle`, `EditBox`, and `Slider` nodes a tap can reach, with their label and viewport tap point, and counts the rejected ones by reason. An `EditBox` reports its placeholder only. `ScrollView`, `PageView`, and custom listeners are not covered.
+- WebSocket capture on web builds: `cocos_network_requests` lists sockets with their frame count, and `cocos_network_request` with `includeBody` returns the last 50 frames, redacted. Sockets opened before the server attached are not seen.
+- `cocos_run_steps` has a `wait_frame` step (web and native, needs `--allow-browser-data`) that waits for a WebSocket frame sent or received after the flow started, filtered by URL, direction, and text or regex on the redacted frame.
 - `cocos_run_steps` has two new steps. `wait_for` waits until any or all of up to 5 node, property, or network conditions match. `wait_stable` waits until finite animations and tweens, scene loads, and, with `--allow-browser-data`, pending requests stay quiet for `quietMs`; it lists what it could not check, which includes running tweens on 3.7.4 and 3.8.3.
+
+### Fixed
+
+- On native builds, WebSocket frames were cut to 2,000 characters before redaction, so a secret in a longer JSON frame could be returned unmasked. Frames are now redacted whole, then cut. A game already hooked by an older server keeps that hook until it restarts; its long frames show a placeholder.
+- Masking JWTs no longer takes seconds on long text that repeats `eyJ`.
 
 ## 2.8.2
 

@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { crc32, inflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection } from '../src/browser.js';
 import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, typeText } from '../src/bridge.js';
-import { networkRequest, networkRequests, recordRequests, redactBody, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
-import { cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, parseCocosLogcat } from '../src/native.js';
+import { documentRequestId, networkRequest, networkRequests, recordedSockets, recordRequests, redactBody, redactFrame, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
+import { BudgetExpired, cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, nativeSocketFrames, parseCocosLogcat } from '../src/native.js';
 import { createServer } from '../src/server.js';
 import { ChromeLauncher } from '../src/chrome.js';
 import './emulation-test.js';
@@ -2344,7 +2347,7 @@ test('MCP run_steps wait_network ignores earlier requests, matches method and st
   const send = (...added: any[]) => { requests.push(...added); added.forEach(request => listener?.(request)); };
   const page: any = {
     url: () => 'http://localhost:3000',
-    on: (_event: string, added: (request: unknown) => void) => { listener = added; },
+    on: (event: string, added: (request: unknown) => void) => { if (event === 'request') listener = added; },
     requests: async () => requests,
     mouse: { move: async () => {}, down: async () => { send(make('http://localhost/api/login', 'POST', 500), make('http://localhost/api/play?token=abc', 'GET', 200)); }, up: async () => {} },
     evaluate: async (_fn: unknown, request: any) => {
@@ -2400,7 +2403,7 @@ test('network history keeps the last 1000 requests in send order behind one list
     const listeners: Array<(request: any) => void> = [];
     const state = { address, later: [] as any[] };
     let calls = 0;
-    const page: any = { url: () => state.address, on: (_event: string, listener: (request: any) => void) => listeners.push(listener), requests: () => calls++ === 0 ? first : Promise.resolve(state.later) };
+    const page: any = { url: () => state.address, on: (event: string, listener: (request: any) => void) => { if (event === 'request') listeners.push(listener); }, requests: () => calls++ === 0 ? first : Promise.resolve(state.later) };
     return { page, state, listeners, emit: (request: any) => listeners.forEach(listener => listener(request)) };
   };
   const list = async (page: any) => await networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) as { matched: number; requests: Array<{ id: number; url: string }> };
@@ -2593,7 +2596,7 @@ async function withSettleGame(flags: Record<string, boolean>, work: (game: any) 
     return made;
   };
   const send = (...added: ReturnType<typeof request>[]) => { for (const one of added) { requests.push(one); listener?.(one); } };
-  const page: any = { url: () => 'http://localhost:3000', on: (_event: string, added: (request: unknown) => void) => { listener = added; }, requests: async () => requests, evaluate: async (fn: (request: unknown) => unknown, input: unknown) => fn(input) };
+  const page: any = { url: () => 'http://localhost:3000', on: (event: string, added: (request: unknown) => void) => { if (event === 'request') listener = added; }, requests: async () => requests, evaluate: async (fn: (request: unknown) => unknown, input: unknown) => fn(input) };
   const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, ...flags });
   const client = new Client({ name: 'self-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -2800,3 +2803,538 @@ test('MCP wait_stable lists what it cannot recognize instead of guessing', () =>
   scene.children.push(node('Hero', [{ uuid: 'anim', __classname__: 'cc.Animation', _nameToState: {} }]));
   assert.deepEqual((await run(stable)).steps[0].value.checked, ['scene', 'sceneLoading']);
 }));
+
+// A page and its sockets as Playwright emits them: request, websocket, and framenavigated are separate events.
+function socketPage(address = 'http://localhost:3000/game') {
+  const state = { address };
+  const mainFrame = { url: () => state.address };
+  const page: any = Object.assign(new EventEmitter(), {
+    url: () => state.address, mainFrame: () => mainFrame, requests: async () => [], consoleMessages: async () => [], pageErrors: async () => [],
+  });
+  const open = (url = 'ws://localhost:9000/ws') => {
+    const socket: any = Object.assign(new EventEmitter(), { url: () => url });
+    page.emit('websocket', socket);
+    return Object.assign(socket, {
+      send: (payload: string | Buffer) => socket.emit('framesent', { payload }),
+      receive: (payload: string | Buffer) => socket.emit('framereceived', { payload }),
+    });
+  };
+  const request = (url: string, extra: { navigation?: boolean; status?: number | null; frame?: () => unknown } = {}) => {
+    const made = {
+      url: () => url, method: () => 'GET', resourceType: () => extra.navigation ? 'document' : 'fetch', failure: () => null, timing: () => ({ responseEnd: 5 }),
+      existingResponse: () => extra.status === null ? null : { status: () => extra.status ?? 200 },
+      isNavigationRequest: () => !!extra.navigation, redirectedTo: () => null, frame: extra.frame ?? (() => mainFrame),
+    };
+    page.emit('request', made);
+    return made;
+  };
+  const navigated = (url: string, frame: unknown = mainFrame) => { state.address = url; page.emit('framenavigated', frame); };
+  recordRequests(page);
+  return { page, state, open, request, navigated };
+}
+const rowsOf = async (page: any) => (await networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) as any).requests as any[];
+const detailOf = async (page: any, id: number) => await networkRequest(page, id, true) as any;
+const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.c2lnbmF0dXJlLXZhbHVl';
+
+test('frame redaction covers JSON, prefixed and framed JSON, form data, text, and binary', () => {
+  assert.deepEqual(JSON.parse(redactFrame(`{"user":"bob","password":"hunter2","note":"${jwt}"}`)), { user: 'bob', password: '[redacted]', note: '[redacted-jwt]' });
+  assert.equal(redactFrame('42["login",{"token":{"v":"nested-secret"}}]'), '42["login",{"token":"[redacted]"}]');
+  assert.equal(redactFrame('42/auth,13[{"password":["p4ss"],"n":1}]'), '42/auth,13[{"password":"[redacted]","n":1}]');
+  assert.equal(redactFrame('451-["save",{"secret":{"v":"s3"}}]'), '451-["save",{"secret":"[redacted]"}]');
+  assert.equal(redactFrame('{"token":{"v":"a1"}}\x1e{"password":{"v":"b2"}}\x1e'), '{"token":"[redacted]"}\x1e{"password":"[redacted]"}\x1e');
+  assert.equal(redactFrame('{"token":{"v":"c3"}}\0'), '{"token":"[redacted]"}\0');
+  assert.equal(redactFrame('data={"token":{"v":"d4"}}'), 'data={"token":"[redacted]"}');
+  for (const [payload, secret] of [
+    ['token={"v":"e5"}', 'e5'], ['password: ["e6"]', 'e6'], ['user=bob&password=f7', 'f7'], [`data=${jwt}`, jwt.slice(0, 20)], ['note=hi token=f8', 'f8'],
+    ['msg: password=g9', 'g9'], ['error: token: g10', 'g10'], ['connect wss://host/path?token=h11&a=1', 'h11'], ['{"url":"wss://host/?token=h12"}', 'h12'],
+    ['authorization: Bearer abcdefgh12345', 'abcdefgh12345'], ['SEND\nauthorization:Bearer abcdefgh999\n\n{"a":1}\0', 'abcdefgh999'], ['{"token":"i13", broken', 'i13'], ['  {"password":"i14"}\n', 'i14'],
+  ] as const) assert.equal(redactFrame(payload).includes(secret), false, `${payload} -> ${redactFrame(payload)}`);
+  assert.equal(redactFrame('ping 42'), 'ping 42');
+  assert.equal(redactFrame(''), '');
+  // Malformed percent escapes make form decoding throw: a placeholder, never the raw payload.
+  assert.equal(redactFrame('%zz=1&password=raw-secret'), '[unredactable frame]');
+  assert.equal(redactFrame(Buffer.from('password=raw')), '[binary 12 bytes]');
+  assert.equal(redactFrame(undefined as unknown as string), '[unredactable frame]');
+  const huge = `password=${'x'.repeat(1_000_000)}`;
+  assert.equal(redactFrame(huge), `[text ${huge.length} chars, too large to redact]`);
+});
+
+test('JWT masking takes linear time and masks everything the single-regex form masked', () => {
+  const masked = '[redacted-jwt]';
+  for (const [text, expected] of [
+    [`xxeyJhbGciOi.${'a'.repeat(5)}.${'b'.repeat(5)}`, `xx${masked}`],
+    [`host.${jwt}`, `host.${masked}`],
+    [`a.b.${jwt}.tail`, `a.b.${masked}.tail`],
+    [`${jwt} ${jwt},${jwt}`, `${masked} ${masked},${masked}`],
+    [`${jwt}.${jwt}`, `${masked}.${masked}`],
+    [`https://host/cb/${jwt}?next=1#${jwt}`, `https://host/cb/${masked}?next=1#${masked}`],
+    [`{"a":"${jwt}","b":["${jwt}"]}`, `{"a":"${masked}","b":["${masked}"]}`],
+    [`end of sentence ${jwt}.`, `end of sentence ${masked}.`],
+    ['eyJab.cdefg.hijkl eyJabcde.fghi.jklmn eyJabcde.fghij', 'eyJab.cdefg.hijkl eyJabcde.fghi.jklmn eyJabcde.fghij'],
+  ] as const) assert.equal(redactText(text), expected, text);
+
+  // Differential check against the original quadratic pattern, on short inputs where its cost does not matter.
+  const original = /eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g;
+  const pieces = ['eyJ', 'ey', 'J', 'ab', 'abcde', '_', '-', '.', '.', ' ', '/'];
+  let seed = 1;
+  const random = () => (seed = seed * 48_271 % 2_147_483_647);
+  for (let round = 0; round < 20_000; round++) {
+    const text = Array.from({ length: random() % 24 }, () => pieces[random() % pieces.length]).join('');
+    assert.equal(redactText(text), text.replace(original, masked), JSON.stringify(text));
+  }
+
+  for (const hostile of ['eyJ'.repeat(30_000), 'eyJ'.repeat(300_000), `${'eyJ'.repeat(100_000)}.abcde`, 'eyJ.'.repeat(200_000), `${'.'.repeat(500_000)}eyJ`, 'eyJaaaaa.a.'.repeat(80_000)]) {
+    const started = Date.now();
+    redactText(hostile);
+    assert.ok(Date.now() - started < 1_000, `${hostile.slice(0, 20)} x ${hostile.length}: ${Date.now() - started} ms`);
+    const framed = Date.now();
+    redactFrame(hostile);
+    assert.ok(Date.now() - framed < 2_000, `frame ${hostile.slice(0, 20)}: ${Date.now() - framed} ms`);
+  }
+});
+
+// A JWT and a nested secret that a cut at 2,000 characters would leave unrecognizable.
+const straddling = [`${'x '.repeat(985)}${jwt} tail`, `{"pad":"${'x'.repeat(100)}","list":["${'y '.repeat(940)}"],"password":{"v":"straddle-secret-${'z'.repeat(100)}"}}`];
+const assertNoStraddle = (data: string[]) => {
+  assert.equal(data.length, 2);
+  for (const text of data) {
+    assert.ok(text.length <= 2_000);
+    assert.doesNotMatch(text, /eyJ|straddle-se/);
+  }
+};
+
+test('web sockets are listed and detailed with redacted frames, redacted before they are cut', async () => {
+  const { page, open, request } = socketPage();
+  request('http://localhost/first');
+  const socket = open('ws://user:pw@localhost:9000/ws?token=url-secret&room=1');
+  request('http://localhost/second');
+  let rows = await rowsOf(page);
+  assert.deepEqual(rows.map(row => row.resourceType), ['fetch', 'websocket', 'fetch'], 'creation order');
+  assert.ok(rows[0].id < rows[1].id && rows[1].id < rows[2].id);
+  assert.deepEqual(rows[1], { id: rows[1].id, method: 'GET', url: rows[1].url, resourceType: 'websocket', status: null, frames: 0 });
+  assert.doesNotMatch(rows[1].url, /url-secret|user:pw/);
+  for (const payload of straddling) socket.receive(payload);
+  rows = await rowsOf(page);
+  assert.deepEqual([rows[1].status, rows[1].frames], [101, 2]);
+  const detail = await detailOf(page, rows[1].id);
+  assert.equal(detail.url, rows[1].url);
+  assert.equal(detail.framesSeen, 2);
+  assert.deepEqual(Object.keys(detail.frames[0]), ['direction', 'at', 'data']);
+  assert.equal(new Date(detail.frames[0].at).toISOString(), detail.frames[0].at);
+  assertNoStraddle(detail.frames.map((frame: any) => frame.data));
+  assert.equal('frames' in (await networkRequest(page, rows[1].id, false) as object), false);
+  socket.emit('socketerror', "WebSocket connection to 'ws://localhost/ws?token=err-secret' failed: password=err-two " + 'e'.repeat(400));
+  socket.emit('close');
+  const closed = (await rowsOf(page))[1];
+  assert.doesNotMatch(closed.failure, /err-secret|err-two/);
+  assert.equal(closed.failure.length, 300);
+  assert.equal(typeof closed.durationMs, 'number');
+  assert.equal((await detailOf(page, closed.id)).timing.durationMs, closed.durationMs);
+  assert.equal((await rowsOf(page)).map(row => row.id).join(), rows.map(row => row.id).join(), 'ids are stable');
+  const [recorded] = await recordedSockets(page);
+  assert.deepEqual([recorded!.id, recorded!.url, recorded!.framesSeen, recorded!.frames.map(frame => [frame.seq, frame.direction, typeof frame.at])], [closed.id, closed.url, 2, [[1, 'received', 'number'], [2, 'received', 'number']]]);
+  recorded!.frames[0]!.data = 'changed';
+  assert.notEqual((await recordedSockets(page))[0]!.frames[0]!.data, 'changed', 'callers get copies');
+});
+
+test('web socket frames and sockets are capped apart from requests, and large results drop the oldest frames', async () => {
+  const { page, open, request } = socketPage();
+  const first = open('ws://localhost/first');
+  const second = open('ws://localhost/second');
+  for (let index = 0; index < 60; index++) first.send(`m${index}`);
+  let [kept] = await recordedSockets(page);
+  assert.deepEqual([kept!.framesSeen, kept!.frames.length, kept!.frames[0]!.seq, kept!.frames.at(-1)!.seq], [60, 50, 11, 60]);
+  for (let index = 0; index < 1_100; index++) request(`http://localhost/r${index}`);
+  assert.equal((await recordedSockets(page)).length, 2, 'the request cap never evicts a socket');
+  second.emit('close');
+  for (let index = 2; index < 50; index++) open(`ws://localhost/s${index}`);
+  open('ws://localhost/extra1');
+  let urls = (await recordedSockets(page)).map(socket => socket.url);
+  assert.equal(urls.length, 50);
+  assert.deepEqual([urls.includes('ws://localhost/first'), urls.includes('ws://localhost/second')], [true, false], 'an ended socket goes first');
+  open('ws://localhost/extra2');
+  urls = (await recordedSockets(page)).map(socket => socket.url);
+  assert.deepEqual([urls.length, urls.includes('ws://localhost/first'), urls.at(-1)], [50, false, 'ws://localhost/extra2'], 'else the oldest');
+
+  const large = socketPage();
+  const socket = large.open();
+  for (let index = 0; index < 50; index++) socket.receive(`${index} ${'\u1ec5 '.repeat(1_000)}`);
+  const detail = await detailOf(large.page, (await rowsOf(large.page))[0].id);
+  assert.ok(fitsResponse(detail));
+  assert.equal(detail.framesDropped, true);
+  assert.ok(detail.frames.length > 0 && detail.frames.length < 50);
+  assert.match(detail.frames.at(-1).data, /^49 /);
+});
+
+test('web sockets end with their document, not on a hash change, and remote pages are not recorded', async () => {
+  const game = 'http://localhost:3000/game';
+  const { page, state, open, request, navigated } = socketPage(game);
+  const ended = async () => (await rowsOf(page)).filter(row => row.resourceType === 'websocket').map(row => row.durationMs !== undefined);
+  open();
+  navigated(`${game}#lobby`);
+  navigated('http://localhost:3000/pushed');
+  // A navigation that answers 204, or is still pending, leaves the document; so does a subframe's.
+  request('http://localhost:3000/nocontent', { navigation: true, status: 204 });
+  navigated('http://localhost:3000/pushed#after');
+  navigated('http://localhost:3000/nocontent');
+  const subframe = { url: () => 'http://localhost:3000/ad' };
+  request('http://localhost:3000/ad', { navigation: true, frame: () => subframe });
+  navigated(state.address, subframe);
+  request('http://localhost:3000/next', { navigation: true, frame: () => { throw new Error('no frame yet'); } });
+  navigated('http://localhost:3000/next');
+  assert.deepEqual(await ended(), [false]);
+  request(`${game}#top`, { navigation: true });
+  navigated(`${game}#top`);
+  open();
+  assert.deepEqual(await ended(), [true, false], 'a reload ends old sockets only');
+  navigated(`${game}#again`);
+  assert.deepEqual(await ended(), [true, false], 'the navigation request is used once');
+  navigated('chrome-error://chromewebdata/');
+  assert.deepEqual(await ended(), [true, true]);
+  state.address = 'https://example.com/account';
+  open('wss://example.com/private');
+  state.address = 'about:blank';
+  open('wss://example.com/blank');
+  assert.equal((await ended()).length, 2, 'only a loopback page has its sockets recorded');
+  state.address = game;
+  open('wss://api.example.test/ws');
+  assert.equal((await ended()).length, 3, 'a loopback page keeps remote sockets');
+});
+
+test('web network waits skip sockets, and documentRequestId ignores them', async () => {
+  const { page, open, request } = socketPage();
+  request('http://localhost:3000/game', { navigation: true });
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, allowBrowserData: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    setTimeout(() => { open('ws://localhost/api/live').receive('hi'); }, 50);
+    for (const step of [{ do: 'wait_network', urlContains: '/api/live', timeoutMs: 300 }, { do: 'wait_for', mode: 'any', conditions: [{ on: 'network', urlContains: '/api/live' }], timeoutMs: 300 }]) {
+      const result = await client.callTool({ name: 'cocos_run_steps', arguments: { steps: [step] } }) as any;
+      assert.equal(result.structuredContent.completed, false, JSON.stringify(result.structuredContent));
+    }
+    const rows = await rowsOf(page);
+    assert.equal(rows.filter(row => row.resourceType === 'websocket').length, 1);
+    assert.equal(await documentRequestId(page), rows[0].id);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
+// Runs the real in-page capture against a fake native WebSocket, as NativeConnection would evaluate it.
+async function withNativeSockets(run: (page: any, open: (url?: string) => any) => Promise<void>, install = true): Promise<void> {
+  const previous = { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, XMLHttpRequest: (globalThis as any).XMLHttpRequest };
+  delete (globalThis as any).__cocosWebInspectorNetwork;
+  Object.assign(globalThis, {
+    fetch: async () => new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }])),
+    WebSocket: class { send() {} },
+    XMLHttpRequest: undefined,
+  });
+  try {
+    const page = await new NativeConnection('http://127.0.0.1:43086', 5_000, async (_url, expression) => (0, eval)(expression)).page();
+    if (install) await nativeNetworkRequests(page, {});
+    await run(page, (url = 'ws://localhost:9000/ws') => new (globalThis as any).WebSocket(url));
+  } finally {
+    Object.assign(globalThis, previous);
+    delete (globalThis as any).__cocosWebInspectorNetwork;
+  }
+}
+
+test('native socket frames are redacted before they are cut, kept bounded in game memory, and shaped like web frames', () => withNativeSockets(async (page, open) => {
+  const state = (globalThis as any).__cocosWebInspectorNetwork;
+  const socket = open();
+  for (const payload of straddling) socket.send(payload);
+  const rows = (await nativeNetworkRequests(page, {}) as any).requests;
+  const detail = await nativeNetworkRequest(page, rows[0].id, true) as any;
+  assertNoStraddle(detail.frames.map((frame: any) => frame.data));
+  assert.deepEqual(state.entries[0].frames.map((frame: any) => [frame.seq, frame.data.length]), [[1, straddling[0]!.length], [2, straddling[1]!.length]], 'whole frames stay in the ring');
+
+  // Web shows the same keys for the same traffic; only closeCode is native.
+  const web = socketPage();
+  const webSocket = web.open();
+  for (const payload of straddling) webSocket.send(payload);
+  const webRow = (await rowsOf(web.page))[0];
+  const webDetail = await detailOf(web.page, webRow.id);
+  assert.deepEqual({ ...rows[0], id: 0, url: '' }, { ...webRow, id: 0, url: '', status: null });
+  assert.deepEqual(webDetail.frames.map((frame: any) => [frame.direction, frame.data]), detail.frames.map((frame: any) => [frame.direction, frame.data]));
+  assert.deepEqual(Object.keys(webDetail).filter(key => key !== 'status'), Object.keys(detail).filter(key => key !== 'status'));
+
+  socket.send(`{"password":"${'p'.repeat(100_000)}"}`);
+  socket.send(new Uint8Array(7));
+  socket.send(new ArrayBuffer(3));
+  assert.deepEqual(state.entries[0].frames.slice(2).map((frame: any) => frame.data), ['[text 100015 chars, too large to redact]', '[binary 7 bytes]', '[binary 3 bytes]']);
+  assert.equal((await nativeNetworkRequest(page, rows[0].id, true) as any).frames[2].data, '[text 100015 chars, too large to redact]');
+
+  const total = () => state.entries.reduce((sum: number, entry: any) => sum + (entry.frames ?? []).reduce((part: number, frame: any) => part + frame.data.length, 0), 0);
+  const other = open();
+  for (let index = 0; index < 15; index++) { socket.send('a'.repeat(100_000)); other.send('b'.repeat(100_000)); }
+  assert.ok(total() <= 2_000_000 && total() > 1_800_000, String(total()));
+  assert.equal(state.frameChars, total());
+  assert.deepEqual([state.entries[0].framesSeen, state.entries[1].framesSeen], [20, 15]);
+  assert.equal(state.entries[0].frames[0].seq, 11, 'the oldest frames anywhere go first');
+  for (let index = 0; index < 60; index++) other.send('c');
+  assert.equal(state.frameChars, total(), 'the per-socket cap is counted');
+
+  // Sockets pushed out of the ring stop holding frames.
+  for (let index = 0; index < 200; index++) open(`ws://localhost/${index}`);
+  socket.send('late');
+  assert.equal(state.entries.length, 200);
+  assert.equal(state.frameChars, 0);
+}));
+
+// cocos_run_steps over MCP for one page; `frames` runs one wait_frame per argument.
+async function frameFlows(page: any, flags: Record<string, boolean>, work: (flows: { call: (steps: unknown[]) => Promise<any>; run: (...steps: unknown[]) => Promise<any> }) => Promise<void>) {
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, ...flags });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const call = (steps: unknown[]) => client.callTool({ name: 'cocos_run_steps', arguments: { steps } }) as Promise<any>;
+  try {
+    await work({ call, run: async (...steps) => (await call(steps)).structuredContent });
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+}
+const frameStep = (extra: Record<string, unknown> = {}) => ({ do: 'wait_frame', timeoutMs: 400, intervalMs: 50, ...extra });
+const soon = (work: () => void, ms = 80) => setTimeout(work, ms);
+
+test('MCP wait_frame takes each new frame once, oldest first, and filters it', async () => {
+  const { page, open } = socketPage();
+  await frameFlows(page, { allowBrowserData: true }, async ({ call, run }) => {
+    const none = await run(frameStep({ timeoutMs: 100 }));
+    assert.equal(none.steps[0].reason, 'No WebSocket frame arrived within the timeout; no WebSocket was captured: sockets opened before the server attached are not seen, so reload after connecting');
+    assert.equal('target' in none.steps[0], false);
+
+    const game = open('ws://localhost/game?token=url-secret');
+    const chat = open('ws://localhost/chat');
+    game.receive('old');
+    const stale = await run(frameStep({ timeoutMs: 100, urlContains: '/game', direction: 'received', textContains: 'old' }));
+    assert.equal(stale.completed, false, 'a frame from before the flow never counts');
+    assert.equal(stale.steps[0].reason, 'No received WebSocket frame on a URL containing "/game" matching textContains arrived within the timeout');
+    assert.equal(stale.steps[0].target, '/game');
+
+    // Oldest first across sockets, each frame once, and a frame one step passed over stays for the next.
+    soon(() => chat.receive('first'));
+    soon(() => { game.receive('second'); game.receive('third'); }, 100);
+    const ordered = await run(frameStep({ textContains: 'third' }), frameStep(), frameStep(), frameStep({ timeoutMs: 100 }));
+    assert.deepEqual(ordered.steps.map((step: any) => step.value?.data), ['third', 'first', 'second', undefined], JSON.stringify(ordered));
+    assert.equal(ordered.failedAt, 3);
+    const value = ordered.steps[1].value;
+    assert.deepEqual(Object.keys(value), ['id', 'url', 'direction', 'at', 'data']);
+    assert.deepEqual([value.url, value.direction, new Date(value.at).toISOString()], ['ws://localhost/chat', 'received', value.at]);
+
+    soon(() => { game.receive('move 12'); game.send('move 34'); chat.send('move 56'); });
+    const filtered = await run(frameStep({ direction: 'sent', urlContains: '/game' }), frameStep({ matches: '^move \\d6$' }), frameStep({ urlContains: '', direction: '', textContains: '', matches: '' }));
+    assert.deepEqual(filtered.steps.map((step: any) => step.value?.data), ['move 34', 'move 56', 'move 12'], JSON.stringify(filtered));
+
+    // Only the redacted text is matchable, and a timeout does not echo the filter that probes it.
+    soon(() => game.receive('{"password":"hunter2","ok":1}'));
+    const secret = await run(frameStep({ textContains: 'hunter2', timeoutMs: 200 }));
+    assert.equal(secret.completed, false);
+    assert.doesNotMatch(JSON.stringify(secret), /hunter2/);
+    soon(() => game.receive('{"password":"hunter2","ok":2}'));
+    const redacted = await run(frameStep({ matches: 'hunter|url-secret', timeoutMs: 200 }));
+    assert.match(redacted.steps[0].reason, /matching matches arrived/);
+    soon(() => game.receive('{"password":"hunter2","ok":3}'));
+    const masked = await run(frameStep({ textContains: '"password":"[redacted]"' }));
+    assert.equal(masked.steps[0].value.data, '{"password":"[redacted]","ok":3}');
+    assert.doesNotMatch(JSON.stringify(masked), /hunter2|url-secret/);
+    assert.equal((await run(frameStep({ urlContains: 'url-secret', timeoutMs: 100 }))).completed, false);
+
+    // A socket created during the flow starts from its first frame.
+    soon(() => open('ws://localhost/late').receive('hello'));
+    assert.equal((await run(frameStep({ urlContains: '/late' }))).steps[0].value.data, 'hello');
+
+    soon(() => game.receive('tick'));
+    soon(() => game.receive('tick'), 200);
+    const repeated = await run({ do: 'repeat', times: 2, steps: [frameStep({ textContains: 'tick', timeoutMs: 1_000 })] }, frameStep({ textContains: 'tick', timeoutMs: 100 }));
+    assert.deepEqual([repeated.steps[0].ok, repeated.steps[0].value.iterations, repeated.failedAt], [true, 2, 1], JSON.stringify(repeated));
+    const short = await run({ do: 'repeat', times: 2, steps: [frameStep({ timeoutMs: 100 })] });
+    assert.match(short.steps[0].reason, /repeat 1\/2 step 0 \(wait_frame\): No WebSocket frame arrived/);
+
+    for (const step of [
+      frameStep({ matches: '(' }), frameStep({ textContains: 'a', matches: 'a' }), frameStep({ direction: 'both' }), frameStep({ text: 'a' }), frameStep({ uuid: 'x' }),
+      frameStep({ matches: 'a'.repeat(201) }), frameStep({ textContains: 'a'.repeat(501) }), frameStep({ urlContains: 5 }), frameStep({ timeoutMs: 1 }), frameStep({ intervalMs: 1 }),
+    ]) assert.equal((await call([step])).isError, true, JSON.stringify(step));
+
+    // 20 frames of multi-byte text pass the response ceiling: the text goes, the verdicts stay.
+    soon(() => { for (let index = 0; index < 20; index++) chat.receive('\u1ec5'.repeat(2_000)); });
+    const large = await call(Array.from({ length: 20 }, () => frameStep({ urlContains: '/chat', timeoutMs: 1_000 })));
+    assert.equal(large.structuredContent.completed, true);
+    assert.ok(fitsResponse(large.structuredContent));
+    assert.equal(large.structuredContent.steps[19].value.data, '[dropped: response limit]');
+  });
+  await frameFlows(page, {}, async ({ call }) => {
+    for (const step of [frameStep(), { do: 'repeat', times: 1, steps: [frameStep()] }]) assert.equal((await call([step])).structuredContent.code, 'BROWSER_DATA_DISABLED');
+  });
+});
+
+test('MCP wait_frame reads native frames newer than the flow, redacted, once each', () => withNativeSockets(async (page, open) => {
+  const receive = (socket: any, data: string) => (socket.onmessage as (event: unknown) => void)({ data });
+  const game = open('ws://localhost/game?token=url-secret');
+  game.onmessage = () => {};
+  game.send('old');
+  await frameFlows(page, { native: true, allowBrowserData: true }, async ({ run }) => {
+    const stale = await run(frameStep({ textContains: 'old', timeoutMs: 100 }));
+    assert.equal(stale.completed, false);
+    assert.doesNotMatch(stale.steps[0].reason, /no WebSocket was captured/);
+
+    soon(() => { game.send('{"token":"raw-secret","n":1}'); receive(game, 'pong'); });
+    const flow = await run(frameStep({ direction: 'received' }), frameStep({ textContains: 'raw-secret', timeoutMs: 100 }));
+    assert.equal(flow.steps[0].value.data, 'pong', JSON.stringify(flow));
+    assert.equal(flow.failedAt, 1, 'the raw payload is not matchable');
+
+    soon(() => { game.send('{"token":"raw-secret","n":2}'); game.send('b'); });
+    const taken = await run(frameStep({ textContains: 'b' }), frameStep({ urlContains: '/game' }), frameStep({ timeoutMs: 100 }));
+    assert.deepEqual(taken.steps.slice(0, 2).map((step: any) => step.value?.data), ['b', '{"token":"[redacted]","n":2}'], JSON.stringify(taken));
+    assert.equal(taken.failedAt, 2);
+    assert.doesNotMatch(JSON.stringify(taken), /raw-secret|url-secret/);
+
+    soon(() => { const late = open('ws://localhost/late'); late.send('hello'); });
+    const late = await run({ do: 'repeat', times: 1, steps: [frameStep({ urlContains: '/late' })] });
+    assert.equal(late.completed, true, JSON.stringify(late));
+  });
+}));
+
+test('MCP wait_frame installs native capture before the first step, and needs browser data', () => withNativeSockets(async (page, open) => {
+  await frameFlows(page, { native: true, allowBrowserData: true }, async ({ run }) => {
+    soon(() => open().send('first'));
+    assert.equal((await run(frameStep())).steps[0].value.data, 'first');
+  });
+  await frameFlows(page, { native: true }, async ({ call }) => {
+    assert.equal((await call([frameStep()])).structuredContent.code, 'BROWSER_DATA_DISABLED');
+  });
+}, false));
+
+test('MCP wait_frame reports a native frame read that outlives its budget as a timeout', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]))) as unknown as typeof fetch;
+  try {
+    const page = await new NativeConnection('http://127.0.0.1:43086', 5_000, async (_url, expression) => {
+      if (expression.includes('"action":"frames"')) throw new BudgetExpired('Native inspector did not answer in time');
+      return { installedAt: 0, installedNow: false, entries: [] };
+    }).page();
+    await frameFlows(page, { native: true, allowBrowserData: true }, async ({ run }) => {
+      // Nothing was read, so it cannot claim that no socket was captured.
+      assert.equal((await run(frameStep())).steps[0].reason, 'No WebSocket frame arrived within the timeout');
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+const assertMasked = (payload: string, ...secrets: string[]) => {
+  const out = redactFrame(payload);
+  for (const secret of secrets) assert.equal(out.includes(secret), false, `${JSON.stringify(payload)} -> ${JSON.stringify(out)}`);
+  return out;
+};
+
+test('frame redaction masks STOMP passcode and passphrase', () => {
+  assertMasked('CONNECT\nlogin:bob\npasscode:hunter2secret\n\n\0', 'hunter2secret');
+  assertMasked('{"passcode":"pc-secret","sshPassphrase":{"v":"pp-secret"}}', 'pc-secret', 'pp-secret');
+  assertMasked('a["CONNECT\\nlogin:bob\\npasscode:sock-secret\\n\\n\\u0000"]', 'sock-secret');
+});
+
+test('frame redaction masks JSON stringified into JSON strings', () => {
+  const twice = JSON.stringify({ body: JSON.stringify({ data: JSON.stringify({ token: 'abc123SECRET' }) }) });
+  assertMasked(twice, 'abc123SECRET');
+  assertMasked(JSON.stringify([JSON.stringify([{ password: { v: 'arr-secret' } }])]), 'arr-secret');
+  assert.doesNotMatch(redactBody(twice).body, /abc123SECRET/);
+  let deep = '{"token":{"v":"deep-secret"}}';
+  for (let index = 0; index < 8; index++) deep = JSON.stringify({ a: deep });
+  assertMasked(deep, 'deep-secret');
+  let nested: unknown = JSON.stringify({ token: 'bottom-secret' });
+  for (let index = 0; index < 20; index++) nested = [nested];
+  assertMasked(JSON.stringify(nested), 'bottom-secret');
+  assert.equal(redactFrame('{"note":"[not json]","list":"{}"}'), '{"note":"[not json]","list":"{}"}');
+});
+
+test('frame redaction masks whole values that are not plain JSON', () => {
+  assertMasked('a["{\\"password\\":\\"p&amp;ss w,rd\\"}"]', 'ss w', 'w,rd');
+  assert.equal(redactFrame('{"token":{"v":"AAASECRET"}}\n{"a":1}'), '{"token":"[redacted]"}\n{"a":1}');
+  assert.equal(redactFrame('{"a":1}\r\n42["x",{"secret":["S9"]}]'), '{"a":1}\n42["x",{"secret":"[redacted]"}]');
+  assert.equal(redactFrame('SEND\ndestination:/q\n\n{"token":{"v":"S3"}}\0'), 'SEND\ndestination:/q\n\n{"token":"[redacted]"}\0');
+  assert.equal(redactFrame('CONNECT\npasscode:S4\n\n{"token":{"v":"S5"}}\0'), 'CONNECT\npasscode:[redacted]\n\n{"token":"[redacted]"}\0');
+  assert.equal(redactFrame('GET\nAuthorization: Token abcdefSECRET\nCookie: a=1; b=SECRETB\nhost:x'), 'GET\nAuthorization: [redacted]\nCookie: [redacted]\nhost:x');
+  assert.equal(redactFrame('password="p&ss w,rd" x'), 'password="[redacted]" x');
+  assert.equal(redactFrame("secret: 'a \\' b;c' tail"), "secret: [redacted]");
+  assert.equal(redactFrame("x secret='a \\' b;c' tail"), "x secret='[redacted]' tail");
+  for (const [payload, ...secrets] of [
+    ['x password="no closing, quote&here', 'closing', 'here'],
+    ['{"password":"p&ss w,rd","n":', 'ss w', 'w,rd'],
+    ['{"token":{"v":"S1"}}{"a":1}', 'S1'],
+    ['{"tokens":["S2"', 'S2'],
+    ['{"token": {"v":"S6"', 'S6'],
+    ['{\n  "token": {\n    "v": "S7"\n  }\n}\n{"a":1}', 'S7'],
+    ['{\n  "password":\n  "S8"\n', 'S8'],
+    ['password=\nS10 more', 'S10', 'more'],
+    ['a["{\\"token\\":{\\"v\\":\\"S11\\"}', 'S11'],
+    ['a["{\\"password\\":\\"p ss-S12\\"}', 'ss-S12'],
+    ['a["MESSAGE\\n\\n{\\"token\\":{\\"v\\":\\"S13\\"}}\\u0000"]', 'S13'],
+    ['data={"token":{"v":"S14"}}&a=1', 'S14'],
+    ['password="a b" {"ok":1}', 'a b'],
+    ["password => 'S18 S19'", 'S18', 'S19'],
+    ['password="a b-S15&q=S16" x', 'b-S15', 'S16'],
+    ['a=1&password=two words S17', 'words', 'S17'],
+  ] as const) assertMasked(payload, ...secrets);
+  assert.equal(redactBody('{"token":{"v":"x"}}\n{"a":1}').body.includes('{"a":1}'), true, 'HTTP bodies are not split into lines');
+
+  for (const hostile of [
+    `a${'\\'.repeat(999_990)}`, `password${'\\'.repeat(999_990)}`, `password="${'\\"'.repeat(499_000)}`, 'password="x" '.repeat(70_000), `password${' '.repeat(999_990)}x`,
+    'a '.repeat(499_000), 'a-'.repeat(499_000), 'password='.repeat(111_000), `token:${'['.repeat(999_990)}`, `x token${'{'.repeat(999_990)}`, '"'.repeat(999_990), 'a=1&'.repeat(249_000),
+    JSON.stringify({ a: 'x\n'.repeat(300_000) }),
+  ]) {
+    const started = Date.now();
+    redactFrame(hostile);
+    assert.ok(Date.now() - started < 2_000, `${JSON.stringify(hostile.slice(0, 20))} x ${hostile.length}: ${Date.now() - started} ms`);
+  }
+});
+
+test('a redacted frame does not keep the whole payload alive', () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  gc();
+  const before = process.memoryUsage().heapUsed;
+  const kept = Array.from({ length: 60 }, (_, index) => redactFrame(`${index} ${'x '.repeat(475_000)}`));
+  gc();
+  const grown = process.memoryUsage().heapUsed - before;
+  assert.equal(kept.at(-1)!.length, 2_000);
+  assert.ok(grown < 15_000_000, `${grown} bytes retained by ${kept.length} frames`);
+});
+
+test('frame redaction is bounded for frames with very many parts or lines', () => {
+  for (const [payload, expected] of [
+    ['\x1e'.repeat(1_000_000), '\x1e'.repeat(2_000)],
+    ['\n'.repeat(1_000_000), '\n'.repeat(2_000)],
+    ['{\x1e'.repeat(499_000), '[text 998000 chars, too many messages to redact]'],
+    ['password=S\n'.repeat(1_001), '[text 11011 chars, too many messages to redact]'],
+    [`${'x\n'.repeat(600)}\x1e`.repeat(2), '[text 2402 chars, too many messages to redact]'],
+  ] as const) {
+    const started = Date.now();
+    assert.equal(redactFrame(payload), expected);
+    assert.ok(Date.now() - started < 1_000, `${JSON.stringify(payload.slice(0, 10))}: ${Date.now() - started} ms`);
+  }
+  for (const hostile of ['\n\x1e'.repeat(499_000), '\0\x1e'.repeat(499_000)]) {
+    const started = Date.now();
+    redactFrame(hostile);
+    assert.ok(Date.now() - started < 1_000, `${Date.now() - started} ms`);
+  }
+  assert.equal(redactFrame(`{"a":1}\x1e`.repeat(1_000)).startsWith('{"a":1}'), true, '1,000 messages are still read');
+  const pretty = JSON.stringify({ rows: Array.from({ length: 1_500 }, (_, index) => index) }, null, 1);
+  assert.equal(redactFrame(pretty).startsWith('{"rows":[0,1,'), true, 'lines of one JSON document are not messages');
+});
+
+test('native frames from a hook of an older server get a seq and hide cut payloads', () => withNativeSockets(async page => {
+  // The ring as the 2.8.2 hook leaves it: no seq, and data cut to 2,000 characters before any redaction.
+  const cut = `{"token":{"v":"old-secret${'x'.repeat(2_000)}`.slice(0, 2_000);
+  const frames = [{ direction: 'received', at: 1, data: cut }, { direction: 'sent', at: 2, data: 'ping' }];
+  (globalThis as any).__cocosWebInspectorNetwork = { entries: [{ id: 1, kind: 'websocket', method: 'GET', url: 'ws://localhost/ws', startedAt: 1, framesSeen: 7, frames }], nextId: 2, installedAt: 1 };
+  const placeholder = '[cut by an older server version; restart the game]';
+  const [socket] = await nativeSocketFrames(page, new Map());
+  assert.deepEqual(socket!.frames.map(frame => [frame.seq, frame.data]), [[6, placeholder], [7, 'ping']]);
+  assert.deepEqual((await nativeSocketFrames(page, new Map([[1, 6]])))[0]!.frames.map(frame => frame.seq), [7]);
+  const detail = await nativeNetworkRequest(page, 1, true) as any;
+  assert.deepEqual(detail.frames.map((frame: any) => frame.data), [placeholder, 'ping']);
+  assert.equal(frames[0]!.data, cut, 'the ring is not rewritten');
+}, false));

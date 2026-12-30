@@ -4,10 +4,10 @@ import type { Page } from 'playwright-core';
 import { z } from 'zod';
 import { BrowserConnection, InspectorError, sanitizeUrl, validateWebPageUrl } from './browser.js';
 import type { ChromeLauncher } from './chrome.js';
-import { BudgetExpired, nativeCaptureNode, nativeClick,nativeConsoleMessages, nativeDrag, nativeNetworkRequest, nativeNetworkRequests, nativePressKey, nativeTypeText, type NativeConnection } from './native.js';
+import { BudgetExpired, nativeCaptureNode, nativeClick,nativeConsoleMessages, nativeDrag, nativeNetworkRequest, nativeNetworkRequests, nativePressKey, nativeSocketFrames, nativeTypeText, type NativeConnection } from './native.js';
 import { RecordingManager } from './recording.js';
 import { logToolCalls } from './call-log.js';
-import { consoleMessages, documentRequestId, networkRequest, networkRequests, pageSnapshot, recordRequests, redactText, storage } from './browser-data.js';
+import { consoleMessages, documentRequestId, networkRequest, networkRequests, pageSnapshot, recordedSockets, recordRequests, redactText, storage } from './browser-data.js';
 import { captureNode, clickNode, devicePresetNames, dragNode, emulateDevice, fitsResponse, inspectCocosPage, networkProfileNames, keyPattern, pressKey, runBridge, typeText, type BridgeRequest } from './bridge.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -480,6 +480,8 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       obj({ do: z.literal('set_property'), ...stepTarget, componentUuid: z.string().min(1), key: z.string().min(1).max(200), value: propertyValue }).refine(oneTarget, oneTargetMessage),
       obj({ do: z.literal('wait_for'), mode: z.enum(['any', 'all']), conditions: z.array(condition).min(1).max(5), timeoutMs: stepTimeout, intervalMs: pollMs }),
       obj({ do: z.literal('wait_stable'), quietMs: z.number().int().min(100).max(10_000).optional(), timeoutMs: stepTimeout, ignoreUrl: blank(z.string().min(1).max(500)) }),
+      obj({ do: z.literal('wait_frame'), urlContains: blank(z.string().min(1).max(500)), direction: blank(z.enum(['sent', 'received'])), textContains: blank(z.string().min(1).max(500)), matches: blank(z.string().min(1).max(200)), timeoutMs: stepTimeout, intervalMs: pollMs })
+        .refine(value => value.textContains === undefined || value.matches === undefined, 'Provide textContains or matches, not both').refine(validRegex, 'matches is not a valid regular expression'),
     ] as const;
     const stepSchema = z.discriminatedUnion('do', [
       ...simpleSteps,
@@ -494,12 +496,18 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       obj({ do: z.literal('repeat'), times: z.number().int().min(1).max(20), steps: z.array(z.discriminatedUnion('do', simpleSteps)).min(1).max(10), until: obj({ ...stepTarget, componentType: blank(z.string().min(1)), key: z.string().min(1).max(200), ...matchFields }).refine(oneTarget, oneTargetMessage).refine(oneMatcher, oneMatcherMessage).refine(validRegex, 'matches is not a valid regular expression').optional() }),
     ]);
     type Step = z.infer<typeof stepSchema>;
-    type NetCursor = { after: number; matched: Set<number>; errors: number };
-    type NetRow = { id: number; method: string; url: string; resourceType: string; status: number | null; failure?: string; durationMs?: number };
+    // frames: framesSeen per socket id when the flow started (later sockets start at 0); taken: "id:seq" of matched frames.
+    // ponytail: a native game restart restarts ids and seq, so these cursors can hide new frames until the step times out; compare installedAt if games restart mid-flow.
+    type NetCursor = { after: number; matched: Set<number>; errors: number; frames: Map<number, number>; taken: Set<string> };
+    type NetRow = { id: number; method: string; url: string; resourceType: string; status: number | null; failure?: string; durationMs?: number; frames?: number };
     type Activity = { sceneUuid: string; paused: boolean; loadingScene: string; animations: number; tweens: number; looping: number; unrecognized: string[] };
     // budget bounds a native read, whose inspector can stay silent; the web history is local.
     // The web read is unlimited so a match cannot fall behind later requests.
-    const listRequests = async (page: Page, budget: number) => ((await (web ? networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) : nativeNetworkRequests(page, { limit: 200 }, budget))) as { requests: NetRow[] }).requests;
+    // Web socket rows are left out: they never complete like a request. Native waits keep seeing theirs.
+    const listRequests = async (page: Page, budget: number) => {
+      const { requests } = await (web ? networkRequests(page, { limit: Number.MAX_SAFE_INTEGER }) : nativeNetworkRequests(page, { limit: 200 }, budget)) as { requests: NetRow[] };
+      return web ? requests.filter(row => row.resourceType !== 'websocket') : requests;
+    };
     const checkNode = async (page: Page, node: Target, until: 'exists' | 'gone' | 'active' | 'hidden') => {
       const matches = ((await runBridge(page, { action: 'findNode', ...(node.uuid ? { uuid: node.uuid } : { path: node.path }), limit: 10 })) as { matches?: Array<{ activeInHierarchy: boolean }> }).matches ?? [];
       const done = until === 'exists' ? matches.length > 0 : until === 'gone' ? matches.length === 0
@@ -590,6 +598,38 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
             return problem ? { ok: false, reason: problem } : { ok: true, detail: requestSummary(hit) };
           }
           if (Date.now() >= stop) return timedOut;
+          await new Promise(resolve => setTimeout(resolve, Math.min(step.intervalMs ?? 100, stop - Date.now())));
+        }
+      }
+      if (step.do === 'wait_frame') {
+        const stop = Math.min(Date.now() + (step.timeoutMs ?? 5_000), deadline);
+        // Frames this step already rejected never match later, so each poll reads only newer ones; later steps start from the flow cursor again.
+        const checked = new Map(net.frames);
+        let captured: number | undefined;
+        // The text filters may hold the secret the agent is looking for, so they are named but not echoed.
+        const timedOut = () => ({ ok: false, reason: `No ${step.direction ? `${step.direction} ` : ''}WebSocket frame${step.urlContains ? ` on a URL containing "${redactText(step.urlContains)}"` : ''}${step.textContains !== undefined ? ' matching textContains' : step.matches !== undefined ? ' matching matches' : ''} arrived within the timeout${captured === 0 ? '; no WebSocket was captured: sockets opened before the server attached are not seen, so reload after connecting' : ''}` });
+        for (;;) {
+          let sockets: Awaited<ReturnType<typeof recordedSockets>>;
+          try {
+            sockets = await (web ? recordedSockets(page) : nativeSocketFrames(page, checked, Math.max(stop - Date.now(), 1_000)));
+          } catch (error) {
+            if (error instanceof BudgetExpired) return timedOut();
+            throw error;
+          }
+          captured = sockets.length;
+          const [hit] = sockets.filter(socket => !step.urlContains || socket.url.includes(step.urlContains))
+            .flatMap(socket => socket.frames
+              .filter(frame => frame.seq > (checked.get(socket.id) ?? 0) && !net.taken.has(`${socket.id}:${frame.seq}`) && (!step.direction || frame.direction === step.direction)
+                && (step.textContains === undefined || frame.data.includes(step.textContains)) && (step.matches === undefined || matchValue(frame.data, { matches: step.matches })))
+              .map(frame => ({ socket, frame })))
+            .sort((left, right) => left.frame.at - right.frame.at);
+          if (hit) {
+            const { socket: { id, url }, frame: { seq, direction, at, data } } = hit;
+            net.taken.add(`${id}:${seq}`);
+            return { ok: true, detail: { id, url, direction, at: new Date(at).toISOString(), data } };
+          }
+          for (const socket of sockets) checked.set(socket.id, socket.framesSeen);
+          if (Date.now() >= stop) return timedOut();
           await new Promise(resolve => setTimeout(resolve, Math.min(step.intervalMs ?? 100, stop - Date.now())));
         }
       }
@@ -749,7 +789,7 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       return step.ifPresent ? { ok: true, skipped: true, reason: clicked.reason ?? 'Not clickable' } : { ok: false, reason: clicked.reason ?? 'Not clickable' };
     };
     server.registerTool('cocos_run_steps', {
-      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request sent after the flow started, whose URL contains a string, optionally with a method and exact status, completes; each request satisfies only one wait_network; needs --allow-browser-data; top level only), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only; it comes back as an image content block, and the step value\'s image field is the 1-based number of that block), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), wait_for (mode any or all over 1 to 5 conditions on node, property, or network; in all, node and property conditions must hold in the same poll and a matched request stays matched; network needs --allow-browser-data), wait_stable (no running finite animation or tween, scene load, or scene change for quietMs, default 500; with --allow-browser-data also no pending request, except those whose URL contains ignoreUrl; the value lists what was not checked), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
+      description: 'Run a short flow in one call instead of one tool call per action: steps click, type, drag, set_property, key, wait_network (wait until a request sent after the flow started, whose URL contains a string, optionally with a method and exact status, completes; each request satisfies only one wait_network; needs --allow-browser-data; top level only), wait_frame (wait for a WebSocket frame sent or received after the flow started, optionally filtered by urlContains, direction sent or received, and one of textContains or a matches regex, both tested against the redacted text cut to 2,000 characters; returns the oldest matching frame, and each frame satisfies only one wait_frame; sockets opened before the server attached are not seen; needs --allow-browser-data), assert_no_errors (fail if the page logged console errors or uncaught exceptions since the flow started or the previous check; optional ignore regex; needs --allow-browser-data; web only), advance_time (run gameMs of game time in about gameMs/scale real time by scaling the clock, default 10x, then restore it, to skip timers and animations), frame_profile (sample frames and fail when a budget of minFps, maxP95Ms, maxFrameMs, maxDrawCalls, or maxSpikes is exceeded), assert (read once and compare, no waiting; fails with expected and actual), screenshot (small image of one node, top level only; it comes back as an image content block, and the step value\'s image field is the 1-based number of that block), repeat (run up to 10 sub-steps up to 20 times, or until a property matches), read (several node or component properties in one step, returned as values: use it to see game state without extra calls), wait (until a node exists, is gone, is active, or is hidden: gone or inactive, which is how a closed popup usually looks), wait_property (equals, notEquals, or matches a regex; returns the matched value), wait_for (mode any or all over 1 to 5 conditions on node, property, or network; in all, node and property conditions must hold in the same poll and a matched request stays matched; network needs --allow-browser-data), wait_stable (no running finite animation or tween, scene load, or scene change for quietMs, default 500; with --allow-browser-data also no pending request, except those whose URL contains ignoreUrl; the value lists what was not checked), and sleep run in order, stopping at the first failure. Use ifPresent on click or wait for optional popups. Each node is looked up again at its step, so scene changes mid-flow are fine. Returns per-step results (plus recent console errors when a step fails and --allow-browser-data is on); handlers may call game servers.',
       inputSchema: obj({ pageUrl, steps: z.array(stepSchema).min(1).max(20), totalTimeoutMs: z.number().int().min(1_000).max(120_000).optional() }),
       annotations: realInput,
     }, async input => {
@@ -757,9 +797,9 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         const page = await browser.page(input.pageUrl);
         const flat = input.steps.flatMap(step => step.do === 'repeat' ? step.steps : [step]);
         const waitsForRequest = (step: (typeof flat)[number]) => step.do === 'wait_network' || step.do === 'wait_for' && step.conditions.some(item => item.on === 'network');
-        const needsData = flat.some(step => waitsForRequest(step) || step.do === 'assert_no_errors');
-        if (needsData && !options.allowBrowserData) throw new InspectorError('BROWSER_DATA_DISABLED', 'wait_network, wait_for network conditions, and assert_no_errors read browser data: start the server with --allow-browser-data');
-        const net: NetCursor = { after: 0, matched: new Set(), errors: 0 };
+        const needsData = flat.some(step => waitsForRequest(step) || step.do === 'wait_frame' || step.do === 'assert_no_errors');
+        if (needsData && !options.allowBrowserData) throw new InspectorError('BROWSER_DATA_DISABLED', 'wait_network, wait_frame, wait_for network conditions, and assert_no_errors read browser data: start the server with --allow-browser-data');
+        const net: NetCursor = { after: 0, matched: new Set(), errors: 0, frames: new Map(), taken: new Set() };
         if (input.steps.some(step => step.do === 'assert_no_errors')) {
           if (!web) throw new InspectorError('BROWSER_DATA_DISABLED', 'assert_no_errors reads the browser console: it is not available for native runtimes');
           net.errors = ((await consoleMessages(page, { types: ['error', 'pageerror'], limit: 1 })) as { matched: number }).matched;
@@ -768,22 +808,29 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         const deadline = Date.now() + totalTimeoutMs;
         // Take the cursor before the first step so the request a click fires is already newer than it.
         // wait_stable reads requests too, and native capture only starts with the first read.
-        const firstWait = flat.find(step => waitsForRequest(step) || step.do === 'wait_stable' && options.allowBrowserData) as { timeoutMs?: number | undefined } | undefined;
+        const firstWait = flat.find(step => waitsForRequest(step) || step.do === 'wait_frame' || step.do === 'wait_stable' && options.allowBrowserData) as { timeoutMs?: number | undefined } | undefined;
         // The first read is part of the first wait: a silent inspector must not hold a short step for the whole flow budget. Floor as for the polls.
-        if (firstWait) net.after = (await listRequests(page, Math.min(Math.max(firstWait.timeoutMs ?? 5_000, 1_000), totalTimeoutMs))).reduce((max, row) => Math.max(max, row.id), 0);
+        if (firstWait) {
+          const rows = await listRequests(page, Math.min(Math.max(firstWait.timeoutMs ?? 5_000, 1_000), totalTimeoutMs));
+          net.after = rows.reduce((max, row) => Math.max(max, row.id), 0);
+          // Native rows include the sockets with their frame counts; web rows here do not.
+          if (flat.some(step => step.do === 'wait_frame')) {
+            for (const socket of web ? await recordedSockets(page) : rows.filter(row => row.resourceType === 'websocket').map(row => ({ id: row.id, framesSeen: row.frames ?? 0 }))) net.frames.set(socket.id, socket.framesSeen);
+          }
+        }
         const results: Array<Record<string, unknown>> = [];
         const images: ImageBlock[] = [];
         let failedAt: number | undefined;
         for (const [i, step] of input.steps.entries()) {
           const started = Date.now();
           // Only a click's text names its target; a type step's text is what gets typed (maybe a password) and must never be echoed.
-          const label = step.do === 'wait_network' ? { target: step.urlContains } : step.do === 'click' ? { target: step.uuid ?? step.path ?? step.text } : 'uuid' in step || 'path' in step ? { target: (step as Target).uuid ?? (step as Target).path } : {};
+          const label = step.do === 'wait_network' ? { target: step.urlContains } : step.do === 'wait_frame' ? (step.urlContains ? { target: redactText(step.urlContains) } : {}) : step.do === 'click' ? { target: step.uuid ?? step.path ?? step.text } : 'uuid' in step || 'path' in step ? { target: (step as Target).uuid ?? (step as Target).path } : {};
           if (started >= deadline) { results.push({ i, do: step.do, ...label, ok: false, ms: 0, reason: 'totalTimeoutMs exceeded' }); failedAt = i; break; }
           try {
             const { detail, ...result } = await runStep(page, step, deadline, net);
             // Only a successful screenshot step has a detail: its image moves to its own block and the value keeps the block number.
             const value = step.do === 'screenshot' && detail ? { ...takeImage(detail as Shot, images), image: images.length } : detail;
-            results.push({ i, do: step.do, ...label, ...result, ...(['read', 'wait_property', 'assert', 'repeat', 'screenshot', 'set_property', 'wait_network', 'wait_for', 'wait_stable', 'advance_time', 'frame_profile'].includes(step.do) ? { value } : {}), ms: Date.now() - started });
+            results.push({ i, do: step.do, ...label, ...result, ...(['read', 'wait_property', 'assert', 'repeat', 'screenshot', 'set_property', 'wait_network', 'wait_frame', 'wait_for', 'wait_stable', 'advance_time', 'frame_profile'].includes(step.do) ? { value } : {}), ms: Date.now() - started });
           } catch (error) {
             const failed = failure(error).structuredContent as { code: string; message: string };
             results.push({ i, do: step.do, ...label, ok: false, ms: Date.now() - started, reason: `${failed.code}: ${failed.message}` });
@@ -795,7 +842,10 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         if (failedAt !== undefined && web && options.allowBrowserData) {
           consoleErrors = await consoleMessages(page, { types: ['error', 'pageerror'], limit: 5 }).then(result => (result as { messages: unknown }).messages, () => undefined);
         }
-        return withImages(response({ completed: failedAt === undefined, ...(failedAt === undefined ? {} : { failedAt }), steps: results, notRun: input.steps.length - results.length, ...(consoleErrors ? { consoleErrors } : {}) }), images);
+        const result = { completed: failedAt === undefined, ...(failedAt === undefined ? {} : { failedAt }), steps: results, notRun: input.steps.length - results.length, ...(consoleErrors ? { consoleErrors } : {}) };
+        // Frame text is server-controlled: up to 20 waits of 2,000 multi-byte characters can pass the response ceiling.
+        if (!fitsResponse(result)) for (const entry of results) if (entry.do === 'wait_frame' && entry.value) entry.value = { ...entry.value as object, data: '[dropped: response limit]' };
+        return withImages(response(result), images);
       } catch (error) {
         return failure(error);
       }
@@ -1016,13 +1066,13 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
 
     const captureNote = `Capture starts ${web ? 'when the server first connects to the browser, on its first tool call that needs it' : 'with the first network call, including a wait_network step'}; requests that failed before then cannot be recovered.`;
     server.registerTool('cocos_network_requests', {
-      description: `List recent network requests since capture started: id, method, URL with secret query values masked, resource type, status, failure, and duration. ${captureNote} Web builds keep the last 1000 requests per page. Use cocos_network_request for headers and bodies.`,
+      description: `List recent network requests since capture started: id, method, URL with secret query values masked, resource type, status, failure, and duration; WebSocket rows (resourceType websocket) also carry the number of frames seen. ${captureNote} Sockets opened before capture started are not seen. Web builds keep the last 1000 requests and 50 sockets per page. Use cocos_network_request for headers, bodies, and frames.`,
       inputSchema: obj({ pageUrl, urlContains: blank(z.string().min(1).max(500)), resourceType: blank(z.string().min(1).max(40)), failedOnly: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() }),
       annotations: browserData,
     }, input => run(async () => (web ? networkRequests : nativeNetworkRequests)(await browser.page(input.pageUrl), input)));
 
     server.registerTool('cocos_network_request', {
-      description: `Return one request by id from cocos_network_requests: headers with authorization and cookies masked, status, timing, and optionally text bodies up to 20 KB with secret-like JSON and form fields masked. ${captureNote}`,
+      description: `Return one request by id from cocos_network_requests: headers with authorization and cookies masked, status, timing, and optionally text bodies up to 20 KB with secret-like JSON and form fields masked. For a WebSocket, includeBody returns its last 50 frames, redacted and then cut to 2,000 characters; the oldest are dropped if the result would be too large. ${captureNote} Sockets opened before capture started are not seen.`,
       inputSchema: obj({ pageUrl, id: z.number().int().min(1), includeBody: z.boolean().optional() }),
       annotations: browserData,
     }, input => run(async () => (web ? networkRequest : nativeNetworkRequest)(await browser.page(input.pageUrl), input.id, input.includeBody ?? false)));

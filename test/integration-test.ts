@@ -1064,6 +1064,19 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end('<p>ok</p>');
   });
+  // Just enough WebSocket: accept the handshake and answer every client message with a short text frame.
+  const upgraded = new Set<import('node:stream').Duplex>();
+  const reply = Buffer.from('42["auth",{"token":{"v":"received-secret"}}]');
+  httpServer.on('upgrade', (request, socket) => {
+    upgraded.add(socket);
+    socket.on('error', () => undefined);
+    socket.on('data', (data: Buffer) => {
+      if ((data[0]! & 0x0f) === 8) socket.end();
+      else socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+    });
+    const accept = createHash('sha1').update(`${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
   const pageUrl = `http://127.0.0.1:${await listen(httpServer)}/`;
   const cdpPort = await reservePort();
   const profileRoot = await mkdtemp(join(tmpdir(), 'cocos-web-inspector-net-'));
@@ -1088,8 +1101,63 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     launched = await launchBrowser(cdpPort, profileRoot);
     const page = launched.context.pages()[0] ?? await launched.context.newPage();
     await page.goto(pageUrl);
+    // Opens a socket, sends a secret, and resolves once the server's answer arrives.
+    const openSocket = (name: string) => page.evaluate(name => new Promise<void>((done, fail) => {
+      const socket = new WebSocket(`ws://${location.host}/ws?name=${name}&token=url-secret`);
+      (globalThis as any).lastSocket = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ password: 'sent-secret' }));
+      socket.onmessage = () => done();
+      socket.onerror = () => fail(new Error('socket failed'));
+    }), name);
+    await openSocket('early');
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     await list('nothing'); // attach the server so it records what follows
+    const sockets = async (): Promise<Array<Record<string, any>>> => (await timed('cocos_network_requests', { resourceType: 'websocket' }, 4_000)).requests;
+    await page.evaluate(() => new Promise<void>(done => {
+      const socket = (globalThis as any).lastSocket as WebSocket;
+      socket.onmessage = () => done();
+      socket.send('after attach');
+    }));
+    assert.deepEqual(await sockets(), [], 'a socket opened before attach is not seen');
+
+    await t.test('web socket frames are redacted; a reload ends sockets and a hash change does not', async () => {
+      await page.goto(pageUrl);
+      // The test drives Chromium over its own CDP client, so the server can lag the page by a few events.
+      const until = async (done: (rows: Array<Record<string, any>>) => boolean) => {
+        let rows = await sockets();
+        for (let attempt = 0; attempt < 60 && !done(rows); attempt++) { await sleep(50); rows = await sockets(); }
+        return rows;
+      };
+      await openSocket('first');
+      const rows = await until(rows => rows[0]?.frames === 2);
+      assert.equal(rows.length, 1, JSON.stringify(rows));
+      const first = rows[0]!;
+      assert.deepEqual([first.method, first.status, first.frames, first.durationMs], ['GET', 101, 2, undefined]);
+      assert.ok(first.url.startsWith('ws://127.0.0.1:') && first.url.includes('name=first'), first.url);
+      const detail = await timed('cocos_network_request', { id: first.id, includeBody: true }, 4_000);
+      assert.deepEqual(detail.frames.map((frame: { direction: string; data: string }) => [frame.direction, frame.data]), [['sent', '{"password":"[redacted]"}'], ['received', '42["auth",{"token":"[redacted]"}]']]);
+      assert.doesNotMatch(JSON.stringify([rows, detail]), /url-secret|sent-secret|received-secret/);
+
+      await page.evaluate(() => { location.hash = 'lobby'; history.pushState(null, '', '/pushed'); });
+      await sleep(300);
+      assert.equal((await sockets())[0]!.durationMs, undefined, 'still open');
+      assert.equal(await page.evaluate(() => (globalThis as any).lastSocket.readyState), 1);
+      await page.reload();
+      assert.equal(typeof (await until(rows => rows[0]?.durationMs !== undefined))[0]!.durationMs, 'number', 'ended by the reload');
+      await openSocket('second');
+      await page.evaluate(() => { location.hash = 'table'; });
+      await sleep(300);
+      const after = await until(rows => rows[1]?.frames === 2);
+      assert.deepEqual(after.map(row => [/name=(\w+)/.exec(row.url)?.[1], row.durationMs === undefined, row.frames]), [['first', false, 2], ['second', true, 2]]);
+      assert.equal(after[0]!.id, first.id);
+      // wait_frame: only frames that arrive after the flow started count, here sent by the page mid-flow.
+      await page.evaluate(() => { setTimeout(() => (globalThis as any).lastSocket.send('mid flow'), 500); });
+      const waited = await flow([{ do: 'wait_frame', urlContains: 'name=second', direction: 'received', textContains: '"auth"', timeoutMs: 5_000 }]);
+      assert.equal(waited.completed, true, JSON.stringify(waited));
+      assert.equal(waited.steps[0].value.data, '42["auth",{"token":"[redacted]"}]');
+      assert.ok(waited.steps[0].ms >= 300, 'the answer from before the flow is not reused');
+      assert.doesNotMatch(JSON.stringify(waited), /url-secret|received-secret/);
+    });
     const fire = async (path: string) => {
       await page.evaluate(url => { void fetch(url).then(response => response.text()).catch(() => undefined); }, path);
       await sleep(300);
@@ -1257,6 +1325,7 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
   } finally {
     await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);
     httpServer.closeAllConnections();
+    upgraded.forEach(socket => socket.destroy());
     await closeServer(httpServer).catch(() => undefined);
     await rm(profileRoot, { recursive: true, force: true });
   }

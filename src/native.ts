@@ -2,9 +2,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { crc32, deflateSync, gunzipSync } from 'node:zlib';
 import type { Page } from 'playwright-core';
-import { type Clip, fitsImage, fitsResponse, nodeCenter, runBridge, visibleClip } from './bridge.js';
+import { type Clip, fitsImage, nodeCenter, runBridge, visibleClip } from './bridge.js';
 import { InspectorError, validateLocalUrl } from './browser.js';
-import { redactBody, redactHeaders, redactText, redactUrl, selectRequests } from './browser-data.js';
+import { redactFrame, redactText, redactUrl, requestDetail, selectRequests, type SocketFrame } from './browser-data.js';
 
 type Evaluate = (webSocketUrl: string, expression: string, timeout: number, budgeted?: boolean) => Promise<unknown>;
 
@@ -297,22 +297,29 @@ export async function nativeTypeText(page: Page, uuid: string, text: string, sub
 // Native network capture. Native builds have no DevTools Network domain, so the first network call installs hooks on
 // XMLHttpRequest (which the jsb fetch polyfill also uses) and WebSocket, keeping a bounded ring of recent traffic in the
 // game's own memory. Only requests and frames after that first call are seen. Self-contained: it runs inside the game.
-type NetworkQuery = { action: 'list' } | { action: 'get'; id: number };
+type NetworkQuery = { action: 'list' } | { action: 'get'; id: number } | { action: 'frames'; after: Record<string, number> };
 
 function nativeNetwork(query: NetworkQuery): unknown {
   const root = globalThis as any;
   const MAX_ENTRIES = 200;
   const MAX_BODY = 100_000;
+  const MAX_FRAME_TOTAL = 2_000_000;
   const clip = (value: unknown): string => typeof value === 'string' ? value.slice(0, MAX_BODY)
     : value instanceof ArrayBuffer ? `[binary ${value.byteLength} bytes]` : value == null ? '' : `[${typeof value}]`;
-  let state = root.__cocosWebInspectorNetwork as { entries: any[]; nextId: number; installedAt: number } | undefined;
+  let state = root.__cocosWebInspectorNetwork as { entries: any[]; nextId: number; installedAt: number; frameChars: number; frameOrder: number } | undefined;
   const installedNow = !state;
   if (!state) {
-    state = root.__cocosWebInspectorNetwork = { entries: [], nextId: 1, installedAt: Date.now() };
+    state = root.__cocosWebInspectorNetwork = { entries: [], nextId: 1, installedAt: Date.now(), frameChars: 0, frameOrder: 0 };
     const record = (entry: any) => {
       entry.id = state!.nextId++;
       state!.entries.push(entry);
-      if (state!.entries.length > MAX_ENTRIES) state!.entries.shift();
+      if (state!.entries.length > MAX_ENTRIES) {
+        const dropped = state!.entries.shift();
+        // A dropped socket can stay open; stop holding its frames.
+        for (const frame of dropped.frames ?? []) state!.frameChars -= frame.data.length;
+        dropped.frames = [];
+        dropped.dropped = true;
+      }
       return entry;
     };
     const Xhr = root.XMLHttpRequest;
@@ -371,8 +378,20 @@ function nativeNetwork(query: NetworkQuery): unknown {
         const entry = record({ kind: 'websocket', method: 'GET', url: String(args[0]), startedAt: Date.now(), frames: [] as any[], framesSeen: 0 });
         const frame = (direction: 'sent' | 'received', data: unknown) => {
           entry.framesSeen++;
-          entry.frames.push({ direction, at: Date.now(), data: clip(data).slice(0, 2_000) });
-          if (entry.frames.length > 50) entry.frames.shift();
+          if (entry.dropped) return;
+          // Frames are kept whole because only Node redacts and then truncates: a cut payload loses key-based masking.
+          const kept = typeof data !== 'string' ? ArrayBuffer.isView(data) ? `[binary ${data.byteLength} bytes]` : clip(data)
+            : data.length > MAX_BODY ? `[text ${data.length} chars, too large to redact]` : data;
+          entry.frames.push({ seq: entry.framesSeen, order: state!.frameOrder++, direction, at: Date.now(), data: kept });
+          state!.frameChars += kept.length;
+          if (entry.frames.length > 50) state!.frameChars -= entry.frames.shift().data.length;
+          // Game memory is bounded across all sockets: the oldest frame anywhere goes first.
+          while (state!.frameChars > MAX_FRAME_TOTAL) {
+            let oldest: any;
+            for (const other of state!.entries) if (other.frames?.length && (!oldest || other.frames[0].order < oldest.frames[0].order)) oldest = other;
+            if (!oldest) break;
+            state!.frameChars -= oldest.frames.shift().data.length;
+          }
         };
         const send = socket.send;
         socket.send = function (data: unknown) { frame('sent', data); return send.call(socket, data); };
@@ -397,8 +416,18 @@ function nativeNetwork(query: NetworkQuery): unknown {
       root.WebSocket = Wrapped;
     }
   }
+  // A game hooked by 2.8.2 keeps that hook until it restarts: its frames have no seq and were cut before redaction.
+  const framesOf = (entry: any): any[] | undefined => entry.frames?.map((frame: any, index: number) => frame.seq ? frame : {
+    ...frame,
+    seq: entry.framesSeen - entry.frames.length + index + 1,
+    data: frame.data.length >= 2_000 ? '[cut by an older server version; restart the game]' : frame.data,
+  });
   if (query.action === 'list') return { installedAt: state.installedAt, installedNow, entries: state.entries.map(({ requestBody: _b, responseBody: _r, frames: _f, requestHeaders: _h, responseHeaders: _rh, ...summary }) => summary) };
-  return { installedNow, entry: state.entries.find(candidate => candidate.id === query.id) ?? null };
+  if (query.action === 'frames') return {
+    sockets: state.entries.filter(entry => entry.kind === 'websocket').map(entry => ({ id: entry.id, url: entry.url, framesSeen: entry.framesSeen, frames: framesOf(entry)!.filter(frame => frame.seq > (query.after[entry.id] ?? 0)) })),
+  };
+  const found = state.entries.find(candidate => candidate.id === query.id);
+  return { installedNow, entry: found ? { ...found, frames: framesOf(found) } : null };
 }
 
 const sinceNote = (installedAt: number, installedNow: boolean) => installedNow
@@ -423,6 +452,17 @@ export async function nativeNetworkRequests(page: Page, options: Parameters<type
   return selectRequests(rows, options, sinceNote(installedAt, installedNow));
 }
 
+/** Sockets in the ring with their frames newer than `after`, redacted here; same shape as recordedSockets. */
+export async function nativeSocketFrames(page: Page, after: Map<number, number>, budget?: number): Promise<Array<{ id: number; url: string; framesSeen: number; frames: SocketFrame[] }>> {
+  const { sockets } = await (page as unknown as BudgetedPage).evaluate(nativeNetwork, { action: 'frames', after: Object.fromEntries(after) }, budget) as { sockets: Array<{ id: number; url: string; framesSeen: number; frames: Array<SocketFrame & { order: number }> }> };
+  return sockets.map(socket => ({
+    id: socket.id,
+    url: redactUrl(socket.url),
+    framesSeen: socket.framesSeen,
+    frames: socket.frames.map(({ seq, direction, at, data }) => ({ seq, direction, at, data: redactFrame(data) })),
+  }));
+}
+
 export async function nativeNetworkRequest(page: Page, id: number, includeBody: boolean): Promise<unknown> {
   const { installedNow, entry } = await page.evaluate(nativeNetwork, { action: 'get', id } satisfies NetworkQuery) as { installedNow: boolean; entry: any };
   if (!entry) throw new InspectorError('REQUEST_NOT_FOUND', `Request ${id} not found; ${installedNow
@@ -430,30 +470,6 @@ export async function nativeNetworkRequest(page: Page, id: number, includeBody: 
     : 'list requests again, older entries are dropped'}`);
   // Split each "name: value" line at its first colon only; dates and URLs carry more.
   const headers = (raw: string): Record<string, string> => Object.fromEntries(raw.split(/\r?\n/).map(line => /^([^:]+):\s*(.*)$/.exec(line)).filter(match => !!match).map(match => [match![1]!.trim().toLowerCase(), match![2]!]));
-  const frames = entry.kind === 'websocket' && includeBody ? entry.frames.map((frame: any) => ({ direction: frame.direction, at: new Date(frame.at).toISOString(), data: redactBody(frame.data).body })) : undefined;
-  // Native results skip runBridge, so enforce the response ceiling here: drop the oldest frames, then the bodies.
-  let result = detail(entry, id, includeBody, headers, frames);
-  while (frames?.length && !fitsResponse(result)) {
-    frames.splice(0, Math.max(1, Math.ceil(frames.length / 4)));
-    result = { ...detail(entry, id, includeBody, headers, frames), framesDropped: true };
-  }
-  return fitsResponse(result) ? result : { ...detail(entry, id, false, headers, undefined), truncated: true, truncationReasons: ['RESPONSE_LIMIT'] };
-}
-
-function detail(entry: any, id: number, includeBody: boolean, headers: (raw: string) => Record<string, string>, frames: unknown[] | undefined): Record<string, unknown> {
-  return {
-    id,
-    method: entry.method,
-    url: redactUrl(entry.url),
-    resourceType: entry.kind,
-    ...(entry.requestHeaders ? { requestHeaders: redactHeaders(entry.requestHeaders) } : {}),
-    ...(includeBody && entry.requestBody ? { requestBody: redactBody(entry.requestBody) } : {}),
-    status: entry.status ?? null,
-    ...(entry.responseHeaders ? { responseHeaders: redactHeaders(headers(entry.responseHeaders)) } : {}),
-    ...(entry.failure ? { failure: String(entry.failure).slice(0, 300) } : {}),
-    ...(entry.closeCode ? { closeCode: entry.closeCode } : {}),
-    ...(includeBody && entry.responseBody ? { responseBody: redactBody(entry.responseBody) } : {}),
-    ...(entry.kind === 'websocket' ? { framesSeen: entry.framesSeen, ...(frames ? { frames } : {}) } : {}),
-    timing: { startedAt: new Date(entry.startedAt).toISOString(), ...(entry.endedAt ? { durationMs: entry.endedAt - entry.startedAt } : {}) },
-  };
+  const frames = includeBody ? entry.frames?.map((frame: any) => ({ direction: frame.direction, at: frame.at, data: redactFrame(frame.data) })) : undefined;
+  return requestDetail(id, { ...entry, url: redactUrl(entry.url), responseHeaders: entry.responseHeaders ? headers(entry.responseHeaders) : undefined, frames }, includeBody);
 }
