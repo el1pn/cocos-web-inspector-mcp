@@ -925,6 +925,20 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     const textClick = await call(client, 'cocos_run_steps', { pageUrl, steps: [{ do: 'click', text: 'Inspector title' }, { do: 'click', text: 'No such text', ifPresent: true }] });
     assert.equal(textClick.completed, true, JSON.stringify(textClick));
     assert.equal(textClick.steps[1].skipped, true);
+    // A failed flow with evidence: a screenshot that decodes, the scene, what can be tapped, and why the node failed.
+    const failing = await client.callTool({ name: 'cocos_run_steps', arguments: { pageUrl, evidence: true, steps: [{ do: 'assert', uuid: byText.matches[0].uuid, componentType: 'Label', key: 'string', equals: 'not the title' }] } }) as any;
+    const { completed, evidence } = JSON.parse(failing.content[0].text);
+    assert.deepEqual([completed, failing.content.length, evidence.dropped, evidence.unavailable], [false, 2, [], []], failing.content[0].text);
+    const size = await page.evaluate(async ({ data, mimeType }) => {
+      const image = new Image();
+      image.src = `data:${mimeType};base64,${data}`;
+      await image.decode();
+      return [image.naturalWidth, image.naturalHeight];
+    }, failing.content[1] as { data: string; mimeType: string });
+    assert.ok(size[0]! > 0 && size[1]! > 0 && failing.content[1].data.length <= 50_000, String(size));
+    assert.equal(evidence.scene.scene.name, 'InspectorTest');
+    assert.ok(evidence.interactables.nodes.length > 0, JSON.stringify(evidence.interactables));
+    assert.equal(evidence.explanation.target.uuid, byText.matches[0].uuid, JSON.stringify(evidence.explanation));
     // assert_no_errors only sees errors logged after the flow started; advance_time skips game time and restores the clock; frame_profile budgets pass or fail.
     await page.evaluate(() => { console.error('error before the flow'); setTimeout(() => console.error('error during the flow password=hunter2'), 800); });
     // Playwright delivers console events a moment after the page logs them; wait so the earlier error is in the baseline.

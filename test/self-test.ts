@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { crc32, inflateSync } from 'node:zlib';
+import { crc32, gzipSync, inflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection } from '../src/browser.js';
@@ -2558,6 +2558,252 @@ test('type step text is never echoed as the step target', async () => {
     assert.doesNotMatch(JSON.stringify(result), /hunter2-secret/);
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
+// Answers the in-page bridge by action: one node per path, inactive when the path ends in "Off", missing when it ends in "Missing", never clickable.
+function evidenceBridge(request: any, extra: Record<string, unknown> = {}) {
+  if (request.action in extra) return extra[request.action];
+  switch (request.action) {
+    case 'findNode': {
+      const path = request.path ?? request.uuid?.slice(3);
+      return { matches: path.endsWith('Missing') ? [] : [{ uuid: `id:${path}`, path, activeInHierarchy: !path.endsWith('Off') }] };
+    }
+    case 'getProperties': return { properties: { string: 'idle' } };
+    case 'getComponents': return { components: [{ type: 'EditBox' }] };
+    case 'nodeInputPoint': return { reason: 'HIDDEN' };
+    case 'getNodeBounds': return { available: true, visible: true, clippedViewport: { x: 0, y: 0, width: 10, height: 10 } };
+    case 'runtimeInfo': return { scene: { name: 'Lobby' } };
+    case 'listInteractables': return { nodes: [{ path: '/Scene/Button' }] };
+    case 'explainClick':
+    case 'explainVisibility': return { explained: request.action, uuid: request.uuid };
+    default: throw new Error(`unexpected ${request.action}`);
+  }
+}
+const viewport = { x: 0, y: 0, width: 100, height: 100 };
+
+async function evidenceFlows(flags: Record<string, boolean>, work: (kit: { page: any; open: (url?: string) => any; request: (url: string, extra?: any) => any; shots: any[]; answers: Record<string, unknown>; during: { run: () => void }; call: (steps: unknown[], args?: Record<string, unknown>) => Promise<any> }) => Promise<void>) {
+  const { page, open, request } = socketPage();
+  const shots: any[] = [];
+  const answers: Record<string, unknown> = {};
+  const during = { run: () => {} };
+  Object.assign(page, {
+    screenshot: async (options: any) => { shots.push(options); return Buffer.from('png-bytes'); },
+    evaluate: async (fn: unknown, input: any) => {
+      if (!input) return String(fn).includes('maxTouchPoints') ? false : String(fn).includes('scrollX') ? [0, 0] : viewport;
+      if (input.action === 'nodeInputPoint') during.run();
+      const answer = evidenceBridge(input, answers);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  });
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, ...flags });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const call = (steps: unknown[], args: Record<string, unknown> = { evidence: true }) => client.callTool({ name: 'cocos_run_steps', arguments: { steps, ...args } }) as Promise<any>;
+    await work({ page, open, request, shots, answers, during, call });
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+}
+const flowResult = (result: any) => JSON.parse(result.content[0].text);
+const press = (path = '/Scene/Button') => ({ do: 'click', path });
+
+test('run_steps evidence is opt-in, only for failures, and explains the failed node', () => evidenceFlows({}, async ({ call, shots }) => {
+  const plain = await call([press()], {});
+  assert.deepEqual(Object.keys(plain.structuredContent), ['completed', 'failedAt', 'steps', 'notRun']);
+  assert.equal(plain.content.length, 1);
+  const off = await call([press()], { evidence: false });
+  assert.deepEqual(Object.keys(off.structuredContent), ['completed', 'failedAt', 'steps', 'notRun']);
+  const passed = await call([{ do: 'wait', path: '/Scene/Ok', until: 'exists' }]);
+  assert.deepEqual([passed.structuredContent.completed, 'evidence' in passed.structuredContent, passed.content.length], [true, false, 1]);
+  assert.equal(shots.length, 0);
+
+  const failed = await call([press()]);
+  const { evidence, ...rest } = flowResult(failed);
+  assert.deepEqual({ ...rest, steps: rest.steps.map((step: any) => ({ ...step, ms: 0 })) }, { ...plain.structuredContent, steps: plain.structuredContent.steps.map((step: any) => ({ ...step, ms: 0 })) });
+  assert.equal(failed.structuredContent, undefined);
+  assert.deepEqual(failed.content[1], { type: 'image', data: Buffer.from('png-bytes').toString('base64'), mimeType: 'image/png' });
+  assert.deepEqual(evidence.screenshot, { captured: true, mimeType: 'image/png', width: 100, height: 100, image: 1 });
+  assert.ok(shots[0].timeout > 0 && shots[0].timeout <= 10_000);
+  assert.deepEqual(evidence.scene, { scene: { name: 'Lobby' } });
+  assert.deepEqual(evidence.interactables, { nodes: [{ path: '/Scene/Button' }] });
+  assert.deepEqual(evidence.explanation, { explained: 'explainClick', uuid: 'id:/Scene/Button' });
+  assert.deepEqual(evidence.unavailable, ['consoleErrors', 'requests', 'frames'].map(name => `${name}: needs --allow-browser-data`));
+  assert.deepEqual([evidence.dropped, 'requests' in evidence, 'frames' in evidence, 'consoleErrors' in rest], [[], false, false, false]);
+
+  const explained = async (...steps: unknown[]) => flowResult(await call(steps)).evidence.explanation;
+  const visibility = (path: string) => ({ explained: 'explainVisibility', uuid: `id:${path}` });
+  const ok = { do: 'wait', path: '/Scene/Ok', until: 'exists' };
+  assert.deepEqual(await explained({ do: 'repeat', times: 2, steps: [ok, press('/Scene/Inner')] }), { explained: 'explainClick', uuid: 'id:/Scene/Inner' });
+  assert.deepEqual(await explained({ do: 'repeat', times: 2, steps: [{ do: 'wait', path: '/Scene/RowOff', until: 'active', timeoutMs: 100 }] }), visibility('/Scene/RowOff'));
+  // The final until check fails: the sub-steps passed, so the until node is the one to explain.
+  assert.deepEqual(await explained({ do: 'repeat', times: 1, until: { path: '/Scene/Score', componentType: 'Label', key: 'string', equals: 'done' }, steps: [ok] }), visibility('/Scene/Score'));
+  const exists = { on: 'node', path: '/Scene/Ok', until: 'exists' };
+  const inactive = { on: 'node', path: '/Scene/PanelOff', until: 'active' };
+  const property = { on: 'property', path: '/Scene/Score', componentType: 'Label', key: 'string', equals: 'done' };
+  assert.deepEqual(await explained({ do: 'wait_for', mode: 'all', conditions: [exists, inactive, property], timeoutMs: 100 }), visibility('/Scene/PanelOff'));
+  assert.deepEqual(await explained({ do: 'wait_for', mode: 'all', conditions: [exists, property], timeoutMs: 100 }), visibility('/Scene/Score'));
+  // A step without a node has nothing to explain, even after one with a node.
+  assert.equal(await explained(ok, { do: 'wait_stable', timeoutMs: 100, quietMs: 5_000 }), undefined);
+  const missing = flowResult(await call([{ do: 'wait', path: '/Scene/Missing', until: 'exists', timeoutMs: 100 }])).evidence;
+  assert.deepEqual([missing.explanation, missing.unavailable.at(-1)], [undefined, 'explanation: Node not found']);
+}));
+
+test('run_steps evidence reports failed and pending requests and new frames, and survives failing parts', () => evidenceFlows({ allowBrowserData: true }, async ({ page, open, request, answers, during, call }) => {
+  const socket = open();
+  socket.receive('before-flow');
+  request('http://localhost:3000/old', { status: 500 });
+  page.consoleMessages = async () => [{ type: () => 'error', text: () => 'broke', location: () => ({ url: '', lineNumber: 0, columnNumber: 0 }) }];
+  during.run = () => {
+    request('http://localhost:3000/fine', {});
+    request('http://localhost:3000/bad', { status: 502 });
+    const hanging = request('http://localhost:3000/hanging', { status: null });
+    hanging.timing = () => ({ responseEnd: -1 });
+    for (let index = 0; index < 7; index++) socket.receive(`frame-${index} ${'x'.repeat(600)}`);
+  };
+  const { evidence, consoleErrors } = flowResult(await call([press()]));
+  assert.deepEqual(evidence.requests.map((row: any) => [row.url.split('/').at(-1), row.status]), [['bad', 502], ['hanging', null]]);
+  assert.deepEqual(evidence.frames.map((frame: any) => [frame.data.slice(0, 7), frame.data.length, frame.direction]), [2, 3, 4, 5, 6].map(index => [`frame-${index}`, 500, 'received']));
+  assert.deepEqual(evidence.unavailable, []);
+  assert.equal(consoleErrors[0].text, 'broke');
+
+  during.run = () => {};
+  answers['listInteractables'] = new Error('page.evaluate: Error: list broke\n    at x');
+  page.screenshot = async () => { throw new Error('screenshot broke'); };
+  const broken = await call([press()]);
+  const partial = broken.structuredContent;
+  assert.equal(partial.steps[0].reason, 'HIDDEN');
+  assert.deepEqual(partial.evidence.unavailable.sort(), ['interactables: list broke', 'screenshot: screenshot broke']);
+  assert.deepEqual([partial.evidence.scene.scene.name, partial.evidence.interactables, partial.evidence.screenshot], ['Lobby', undefined, undefined]);
+
+  // Only evidence needs the request cursor: failing to read it must not fail the flow.
+  page.requests = async () => { throw new Error('history broke'); };
+  const passing = await call([{ do: 'wait', path: '/Scene/Ok', until: 'exists' }]);
+  assert.equal(passing.structuredContent.completed, true, JSON.stringify(passing));
+}));
+
+test('run_steps evidence reports a request cursor it could not take', () => evidenceFlows({ allowBrowserData: true }, async ({ page, call }) => {
+  page.requests = async () => { throw new Error('history broke'); };
+  const result = flowResult(await call([press()]));
+  assert.equal(result.steps[0].reason, 'HIDDEN');
+  assert.deepEqual(result.evidence.unavailable, ['requests', 'frames'].map(name => `${name}: not read at flow start: history broke`));
+}));
+
+test('run_steps evidence never adds past the response ceiling', () => evidenceFlows({ allowBrowserData: true }, async ({ page, open, answers, during, call }) => {
+  const ceiling = 200_000 - 4_096;
+  const size = (result: any) => Buffer.byteLength(JSON.stringify(result), 'utf8');
+  answers['listInteractables'] = { nodes: Array.from({ length: 30 }, () => ({ name: '\u00e9\u5b57'.repeat(600) })) };
+  const socket = open();
+  during.run = () => { for (let index = 0; index < 5; index++) socket.receive('\u5b57'.repeat(500)); };
+  let shotBytes = 20_000;
+  page.screenshot = async () => Buffer.alloc(shotBytes);
+  const shot = { do: 'screenshot', path: '/Scene/Card' };
+
+  const trimmed = await call([shot, shot, shot, press()]);
+  assert.ok(size(trimmed) <= ceiling, String(size(trimmed)));
+  const first = flowResult(trimmed).evidence;
+  assert.deepEqual(first.dropped, ['frames', 'requests', 'interactables']);
+  assert.deepEqual([first.explanation.explained, first.scene.scene.name], ['explainClick', 'Lobby']);
+  assert.equal(trimmed.content.filter((block: any) => block.type === 'image').length, 4);
+
+  // Earlier images leave less than 1,000 bytes for the evidence screenshot.
+  shotBytes = 30_000;
+  const full = await call([shot, shot, shot, shot, press()]);
+  assert.ok(size(full) <= ceiling, String(size(full)));
+  assert.equal(flowResult(full).evidence.screenshot, undefined);
+  assert.equal(flowResult(full).evidence.dropped[0], 'screenshot');
+  assert.equal(full.content.filter((block: any) => block.type === 'image').length, 4);
+
+  // Without earlier images the evidence screenshot is capped at 50,000 base64 bytes.
+  shotBytes = 60_000;
+  page.context = () => ({ newCDPSession: async () => ({ send: async () => ({ data: 'A'.repeat(60_000) }), detach: async () => {} }) });
+  const capped = await call([press()]);
+  assert.ok(size(capped) <= ceiling);
+  assert.deepEqual(flowResult(capped).evidence.unavailable, ['screenshot: RESPONSE_LIMIT']);
+}));
+
+test('run_steps evidence never echoes the text of a failed type step', () => evidenceFlows({ allowBrowserData: true }, async ({ page, open, request, answers, call }) => {
+  const secret = 'pa ss"word';
+  const socket = open();
+  // The type step fails after typing, with an error that quotes the text, as a driver error would.
+  answers['nodeInputPoint'] = { x: 1, y: 1 };
+  answers['selectEditBox'] = true;
+  page.mouse = { move: async () => {}, down: async () => {}, up: async () => {} };
+  page.keyboard = { insertText: async (text: string) => { throw new Error(`insertText("${text}") failed`); }, press: async () => {} };
+  answers['listInteractables'] = { nodes: [{ name: `echo ${secret}` }] };
+  answers['explainClick'] = { label: secret };
+  page.consoleMessages = async () => [{ type: () => 'error', text: () => `typed ${secret}`, location: () => ({ url: '', lineNumber: 0, columnNumber: 0 }) }];
+  const bridge = page.evaluate;
+  page.evaluate = async (fn: unknown, input: any) => {
+    if (input?.action === 'getComponents') {
+      request(`http://localhost:3000/login?q=${encodeURIComponent(secret)}`, { status: 500 });
+      socket.send(`say ${secret} and ${JSON.stringify(secret)}`);
+    }
+    return bridge(fn, input);
+  };
+  for (const steps of [[{ do: 'type', path: '/Scene/Name', text: secret }], [{ do: 'repeat', times: 1, steps: [{ do: 'type', path: '/Scene/Name', text: secret }] }]]) {
+    const result = await call(steps);
+    const { evidence, completed, steps: [step] } = flowResult(result);
+    assert.equal(completed, false);
+    assert.match(step.reason, /insertText\("\[redacted\]"\) failed/);
+    assert.deepEqual([evidence.requests.length, evidence.frames.length, evidence.explanation], [1, 1, { label: '[redacted]' }]);
+    for (const copy of [secret, encodeURIComponent(secret), 'ss\\"word', 'ss\\\\\\"word']) assert.equal(JSON.stringify(result).includes(copy), false, copy);
+  }
+}));
+
+// Native evidence with a fake adb: a raw screencap for the screenshot, and input that fails on the typed text.
+test('native run_steps evidence captures the screen over adb and skips a silent inspector', { skip: process.platform === 'win32' && 'the fake adb is a shell script' }, async () => {
+  const real = { fetch: globalThis.fetch, path: process.env.PATH };
+  const dir = mkdtempSync(join(tmpdir(), 'fake-adb-'));
+  const raw = Buffer.alloc(12 + 64 * 32 * 4, 200);
+  raw.writeUInt32LE(64, 0);
+  raw.writeUInt32LE(32, 4);
+  raw.writeUInt32LE(1, 8);
+  writeFileSync(join(dir, 'screen.gz'), gzipSync(raw));
+  writeFileSync(join(dir, 'adb'), `#!/bin/sh\ncase "$*" in *screencap*) exec /bin/cat '${join(dir, 'screen.gz')}';; *dumpsys*) echo CocosEditBoxActivity;; *"input text"*) exit 1;; esac\nexit 0\n`, { mode: 0o755 });
+  globalThis.fetch = (async () => new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]))) as typeof fetch;
+  process.env.PATH = dir;
+  let hang = false;
+  let silent = 0;
+  const alive = setInterval(() => {}, 1_000);
+  const evaluate = async (_url: string, expression: string, timeout: number) => {
+    const action = /"action":"(\w+)"/.exec(expression)?.[1] ?? 'other';
+    if (hang && action !== 'findNode') {
+      silent++;
+      await new Promise(resolve => setTimeout(resolve, timeout));
+      throw new BudgetExpired('Native inspector did not answer in time');
+    }
+    return action === 'nodeInputPoint' ? { x: 1, y: 2 } : action === 'other' ? {} : evidenceBridge({ action, path: /"path":"([^"\\]+)/.exec(expression)?.[1] ?? '/Scene/Name' });
+  };
+  const server = createServer(new NativeConnection('http://127.0.0.1:43086', 60_000, evaluate), { allowRuntimeMutation: true, native: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const flow = async (step: unknown) => client.callTool({ name: 'cocos_run_steps', arguments: { steps: [step], evidence: true } }) as Promise<any>;
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const typed = await flow({ do: 'type', path: '/Scene/Name', text: 'hunter2-secret' });
+    assert.match(flowResult(typed).steps[0].reason, /input text \[redacted\]$/);
+    assert.equal(JSON.stringify(typed).includes('hunter2'), false);
+    assert.deepEqual([flowResult(typed).evidence.screenshot.width, flowResult(typed).evidence.screenshot.height], [64, 32]);
+
+    hang = true;
+    const started = Date.now();
+    const hung = await flow({ do: 'wait', path: '/Scene/RowOff', until: 'active', timeoutMs: 100 });
+    assert.ok(Date.now() - started < 10_000, `${Date.now() - started} ms`);
+    assert.equal(silent, 1, 'one inspector timeout skips the remaining reads');
+    const { evidence, steps } = flowResult(hung);
+    assert.equal(steps[0].ok, false);
+    assert.equal(evidence.screenshot.image, 1);
+    assert.match(evidence.unavailable.join('|'), /scene: .*\|interactables: skipped after an inspector timeout\|explanation: skipped after an inspector timeout/);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+    clearInterval(alive);
+    globalThis.fetch = real.fetch;
+    process.env.PATH = real.path;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -46,11 +46,13 @@ type Quaternion = { x: number; y: number; z: number; w: number };
 type PropertyValue = boolean | number | string | { x: number; y: number; z?: number | undefined; w?: number | undefined } | { width: number; height: number } | { r: number; g: number; b: number; a?: number | undefined };
 
 const MAX_BYTES = 200_000;
+/** Largest encoded result, leaving room for the protocol envelope. */
+export const RESPONSE_CEILING = MAX_BYTES - 4_096;
 
 /** Whether a tool result, sent as both text and structuredContent, stays under the response ceiling. */
 export function fitsResponse(result: unknown): boolean {
   const encoded = JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
-  return Buffer.byteLength(encoded, 'utf8') <= MAX_BYTES - 4_096;
+  return Buffer.byteLength(encoded, 'utf8') <= RESPONSE_CEILING;
 }
 
 // Longest legitimate call is frameProfile at 30 s; a frozen page (paused debugger, hung main thread) never answers page.evaluate.
@@ -91,17 +93,35 @@ export async function visibleClip(page: Page, uuid: string): Promise<Clip | { re
 }
 
 /** Whether base64 image data stays under the response ceiling. */
-export const fitsImage = (data: string, limit = MAX_BYTES - 4_096) => Buffer.byteLength(JSON.stringify({ data }), 'utf8') <= Math.min(limit, MAX_BYTES - 4_096);
+export const fitsImage = (data: string, limit = RESPONSE_CEILING) => Buffer.byteLength(JSON.stringify({ data }), 'utf8') <= Math.min(limit, RESPONSE_CEILING);
 
 export async function captureNode(page: Page, uuid: string, maxBytes?: number): Promise<unknown> {
   const clip = await visibleClip(page, uuid);
   if ('reason' in clip) return { captured: false, reason: clip.reason };
+  return captureClip(page, clip, maxBytes);
+}
+
+/** The game canvas inside the viewport, or the whole viewport without one. */
+export async function screenClip(page: Page): Promise<Clip> {
+  return page.evaluate(() => {
+    const whole = { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
+    const rect = ((globalThis as any).cc?.game?.canvas ?? document.querySelector('#GameCanvas'))?.getBoundingClientRect?.();
+    if (!rect) return whole;
+    const x = Math.max(rect.left, 0);
+    const y = Math.max(rect.top, 0);
+    const width = Math.min(rect.right, whole.width) - x;
+    const height = Math.min(rect.bottom, whole.height) - y;
+    return width > 0 && height > 0 ? { x, y, width, height } : whole;
+  });
+}
+
+export async function captureClip(page: Page, clip: Clip, maxBytes?: number, timeout?: number): Promise<unknown> {
   const fits = (data: string) => fitsImage(data, maxBytes);
   const size = { width: Math.round(clip.width), height: Math.round(clip.height) };
   // Device-pixel PNG, then CSS-pixel JPEG quality steps.
   const attempts: Array<{ type: 'png' | 'jpeg'; quality?: number; scale: 'device' | 'css' }> = [{ type: 'png', scale: 'device' }, ...[80, 60, 40].map(quality => ({ type: 'jpeg' as const, quality, scale: 'css' as const }))];
   for (const options of attempts) {
-    const data = (await page.screenshot({ ...options, clip })).toString('base64');
+    const data = (await page.screenshot({ ...options, clip, ...(timeout ? { timeout } : {}) })).toString('base64');
     if (fits(data)) return { captured: true, mimeType: `image/${options.type}`, data, ...size };
   }
   // Playwright has no output scale, so downscale through CDP; its clip is document-relative.

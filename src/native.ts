@@ -149,12 +149,21 @@ export async function nativeDrag(page: Page, uuid: string, dx: number, dy: numbe
 export async function nativeCaptureNode(page: Page, uuid: string, maxBytes?: number): Promise<unknown> {
   const clip = await visibleClip(page, uuid);
   if ('reason' in clip) return { captured: false, reason: clip.reason };
-  const raw = gunzipSync(await adbBuffer(['exec-out', 'screencap | gzip -1']), { maxOutputLength: 256 * 1024 * 1024 });
-  return cropPng(raw, clip, maxBytes);
+  return cropPng(await screencap(), clip, maxBytes);
+}
+
+async function screencap(end?: number): Promise<Buffer> {
+  return gunzipSync(await adbBuffer(['exec-out', 'screencap | gzip -1'], end), { maxOutputLength: 256 * 1024 * 1024 });
+}
+
+/** The whole device screen; it needs adb only, not the inspector. */
+export async function nativeCaptureScreen(_page: Page, maxBytes: number, end?: number): Promise<unknown> {
+  // A full screen needs coarser sampling steps than one node to fit a small cap.
+  return cropPng(await screencap(end), { x: 0, y: 0, width: Infinity, height: Infinity }, maxBytes, [1, 2, 3, 4, 6, 8, 12, 16]);
 }
 
 /** Crops a raw screencap to the clip and encodes an RGB PNG, sampling every n-th pixel until it fits the response. */
-export function cropPng(raw: Buffer, clip: Clip, maxBytes?: number): unknown {
+export function cropPng(raw: Buffer, clip: Clip, maxBytes?: number, steps = [1, 2, 3, 4, 6, 8]): unknown {
   if (raw.length < 12) return { captured: false, reason: 'SCREENCAP_FAILED' };
   const screenWidth = raw.readUInt32LE(0);
   const screenHeight = raw.readUInt32LE(4);
@@ -168,7 +177,7 @@ export function cropPng(raw: Buffer, clip: Clip, maxBytes?: number): unknown {
   const bottom = Math.min(screenHeight, Math.ceil(clip.y + clip.height));
   if (right <= left || bottom <= top) return { captured: false, reason: 'OUTSIDE_VIEWPORT' };
   // ponytail: nearest-pixel sampling keeps this dependency-free; box filtering would read text better when downscaled.
-  for (const step of [1, 2, 3, 4, 6, 8]) {
+  for (const step of steps) {
     const width = Math.ceil((right - left) / step);
     const height = Math.ceil((bottom - top) / step);
     const rows = Buffer.alloc((width * 3 + 1) * height);
