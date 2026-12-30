@@ -283,16 +283,20 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       if ('reason' in found) return { reason: found.reason };
       area = found;
     } else if (web) area = await screenClip(page);
-    const rects = await maskRects(page, input.masks);
+    const before = await maskRects(page, input.masks);
     const clip = wholePixels(area);
     let image: Image;
-    if (web) image = decodePng(await page.screenshot({ type: 'png', scale: 'css', clip, timeout: Math.max(end - Date.now(), 5_000) }));
-    else {
+    if (web) {
+      image = decodePng(await page.screenshot({ type: 'png', scale: 'css', clip, timeout: Math.max(end - Date.now(), 5_000) }));
+      // Masks and bounds assume one image pixel per viewport pixel.
+      if (image.width !== clip.width || image.height !== clip.height) return { reason: 'SCALE_MISMATCH' };
+    } else {
       const cropped = await nativeImage(clip, Math.max(end, Date.now() + 10_000));
       if ('reason' in cropped) return cropped;
       image = cropped;
     }
-    return { image, origin: { x: clip.x, y: clip.y }, masks: rects };
+    // Read again after the capture: a masked node may have moved or appeared while it was taken.
+    return { image, origin: { x: clip.x, y: clip.y }, masks: [...before, ...await maskRects(page, input.masks)] };
   };
   const compareScreenshot = async (page: Page, input: ShotInput & CompareOptions): Promise<CompareOutcome> => {
     const baseline = await imageBaselines!.read(input.name);

@@ -179,7 +179,7 @@ test('baseline store stays inside its directory and never leaves temporary files
 // A fake 2.x/3.x page: `screen` draws the viewport, `nodes` answers lookups by path.
 type Node = { bounds?: { x: number; y: number; width: number; height: number } | undefined; active?: boolean; count?: number };
 function fakePage(nodes: Record<string, Node> = {}) {
-  const state = { screen: (x: number, y: number): Color => [x * 4 % 256, y * 4 % 256, 90], viewport: { x: 0, y: 0, width: 40, height: 30 }, shots: [] as any[], onShot: () => {} };
+  const state = { screen: (x: number, y: number): Color => [x * 4 % 256, y * 4 % 256, 90], viewport: { x: 0, y: 0, width: 40, height: 30 }, shots: [] as any[], onShot: () => {}, scale: 1 };
   const bridge = (request: any): unknown => {
     const path: string = request.path ?? request.uuid?.slice(3);
     const node = nodes[path];
@@ -194,7 +194,7 @@ function fakePage(nodes: Record<string, Node> = {}) {
       state.shots.push(options);
       state.onShot();
       const { x, y, width, height } = options.clip;
-      return encodePng(picture(width, height, (column, row) => state.screen(x + column, y + row)));
+      return encodePng(picture(Math.round(width * state.scale), Math.round(height * state.scale), (column, row) => state.screen(x + column, y + row)));
     },
   };
   return { page, state, bridge };
@@ -321,6 +321,48 @@ test('save and compare screenshots, with masks, mismatches, and no resizing', as
       assert.equal((await call('cocos_save_baseline', { name: 'lobby', overwrite: true })).structuredContent.saved, true);
       assert.equal(decodePng(readFileSync(file('lobby'))).data[(5 * 40 + 10) * 4 + 3], 255);
       assert.deepEqual(readdirSync(directory).sort(), [`lobby.${suffix}.png`, `panel.${suffix}.png`]);
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a mask that appears during the capture still hides its pixels', async () => {
+  const nodes: Record<string, Node> = { '/Scene/Balance': { bounds: { x: 5, y: 5, width: 4, height: 2 }, active: false } };
+  const { page, state } = fakePage(nodes);
+  const directory = temporary();
+  try {
+    await withClient(createServer({ page: async () => page, close: async () => {} } as any, { baselineDir: directory }), async (_client, call) => {
+      // It appears during the second capture, the one that gets saved.
+      state.onShot = () => { if (state.shots.length === 2) nodes['/Scene/Balance']!.active = true; };
+      const saved = await call('cocos_save_baseline', { name: 'wallet', masks: [{ path: '/Scene/Balance' }] });
+      assert.equal(saved.structuredContent.maskedPixels, 8, saved.content[0].text);
+      assert.equal(decodePng(readFileSync(join(directory, `wallet.${suffix}.png`))).data[(5 * 40 + 5) * 4 + 3], 0);
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('comparison waits for a node that is not there yet and refuses a scaled capture', async () => {
+  const nodes: Record<string, Node> = {};
+  const { page, state } = fakePage(nodes);
+  const directory = temporary();
+  try {
+    await withClient(createServer({ page: async () => page, close: async () => {} } as any, { baselineDir: directory }), async (_client, call) => {
+      nodes['/Scene/Popup'] = { bounds: { x: 2, y: 2, width: 10, height: 8 } };
+      await call('cocos_save_baseline', { name: 'popup', path: '/Scene/Popup' });
+      const popup = nodes['/Scene/Popup'];
+      delete nodes['/Scene/Popup'];
+      setTimeout(() => { nodes['/Scene/Popup'] = popup; }, 250);
+      const late = await call('cocos_compare_screenshot', { name: 'popup', path: '/Scene/Popup' });
+      assert.equal(late.structuredContent?.passed, true, late.content[0].text);
+
+      // Browser zoom: the image would no longer line up with node bounds and masks.
+      state.scale = 0.8;
+      assert.equal((await call('cocos_compare_screenshot', { name: 'popup', timeoutMs: 100 })).structuredContent.reason, 'SCALE_MISMATCH');
+      assert.deepEqual((await call('cocos_save_baseline', { name: 'zoomed', timeoutMs: 100 })).structuredContent, { saved: false, reason: 'SCALE_MISMATCH' });
+      assert.deepEqual(readdirSync(directory), [`popup.${suffix}.png`]);
     });
   } finally {
     rmSync(directory, { recursive: true, force: true });

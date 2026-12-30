@@ -173,6 +173,8 @@ const masked = ({ image, origin, masks }: Exclude<Awaited<ReturnType<Grab>>, { r
 const sameSize = (first: Image, second: Image) => first.width === second.width && first.height === second.height;
 const pause = (until: number) => new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(RETRY_MS, until - Date.now()))));
 const size = ({ width, height }: Image) => ({ width, height });
+// A popup or scene still loading is not a failure until the time is up.
+const notYet = (error: unknown) => error instanceof Error && /Node not found|Active Cocos scene not found/.test(error.message);
 
 export type CompareOptions = { threshold?: number | undefined; maxDiffRatio?: number | undefined; timeoutMs?: number | undefined };
 export type CompareOutcome = { result: Record<string, unknown> & { passed: boolean; reason?: string }; actual?: Image; diff?: Image };
@@ -195,8 +197,12 @@ export async function compareWithBaseline(baseline: Image, grab: Grab, options: 
     };
   };
   for (;;) {
-    const outcome = await once();
-    if (outcome.result.passed || Date.now() >= stop) return outcome;
+    try {
+      const outcome = await once();
+      if (outcome.result.passed || Date.now() >= stop) return outcome;
+    } catch (error) {
+      if (Date.now() >= stop || !notYet(error)) throw error;
+    }
     await pause(stop);
   }
 }
