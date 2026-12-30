@@ -7,6 +7,7 @@ export type BridgeRequest =
   | { action: 'getNode'; uuid: string }
   | { action: 'getNodeBounds'; uuid: string }
   | { action: 'nodeInputPoint'; uuid: string }
+  | { action: 'listInteractables'; pathPrefix?: string | undefined; limit?: number | undefined }
   | { action: 'selectEditBox'; uuid: string }
   | { action: 'snapshotSubtree'; uuid: string; maxDepth?: number | undefined; maxNodes?: number | undefined }
   | { action: 'semanticSnapshot'; uuid?: string | undefined; maxDepth?: number | undefined; maxNodes?: number | undefined }
@@ -31,6 +32,7 @@ export type BridgeRequest =
   | { action: 'explainVisibility'; uuid: string }
   | { action: 'explainLayout'; uuid: string }
   | { action: 'animationReport'; limit?: number | undefined }
+  | { action: 'activity' }
   | { action: 'frameProfile'; frames?: number | undefined; timeoutMs?: number | undefined }
   | { action: 'eventTrace'; durationMs?: number | undefined; limit?: number | undefined }
   | { action: 'timeScale'; scale?: number | undefined }
@@ -461,7 +463,7 @@ export function inspectCocos(request: BridgeRequest): unknown {
   if (!cc || !/^[23]\./.test(version)) throw new Error('Cocos Creator 2.x/3.x runtime not found');
   const is2 = version.startsWith('2.');
   // ponytail: 2.x supports the read-only core only; add an action here once its 2.x mapping is verified against a 2.x fixture.
-  if (is2 && !['runtimeInfo', 'runtimeDiagnostics', 'sceneTree', 'findNode', 'getNode', 'getNodeBounds', 'nodeInputPoint', 'selectEditBox', 'getComponents', 'getProperties', 'highlightNode', 'pause', 'resume', 'stepFrame', 'showStats', 'setNodeActive', 'setTransform', 'snapshotSubtree', 'timeScale', 'setProperty', 'callMethod', 'pickAt', 'selection', 'semanticSnapshot', 'explainClick', 'listenerReport', 'eventTrace', 'frameProfile', 'animationReport', 'dynamicAtlas', 'assetReport', 'explainVisibility', 'explainLayout'].includes(request.action)) throw new Error(`Unsupported on Cocos 2.x: ${request.action}`);
+  if (is2 && !['runtimeInfo', 'runtimeDiagnostics', 'sceneTree', 'findNode', 'getNode', 'getNodeBounds', 'nodeInputPoint', 'listInteractables', 'selectEditBox', 'getComponents', 'getProperties', 'highlightNode', 'pause', 'resume', 'stepFrame', 'showStats', 'setNodeActive', 'setTransform', 'snapshotSubtree', 'timeScale', 'setProperty', 'callMethod', 'pickAt', 'selection', 'semanticSnapshot', 'explainClick', 'listenerReport', 'eventTrace', 'frameProfile', 'animationReport', 'activity', 'dynamicAtlas', 'assetReport', 'explainVisibility', 'explainLayout'].includes(request.action)) throw new Error(`Unsupported on Cocos 2.x: ${request.action}`);
   const scene = cc.director?.getScene?.();
   if (!scene) throw new Error(`Active Cocos scene not found (${cc.director ? 'director has no scene yet' : 'no director'}); the game may still be booting or loading a scene, retry shortly: cocos_wait_for_property keeps polling until the scene and node exist, or repeat cocos_find_node`);
 
@@ -513,6 +515,16 @@ export function inspectCocos(request: BridgeRequest): unknown {
     activeInHierarchy: node?.activeInHierarchy !== false,
     componentTypes: components(node).slice(0, 100).map(componentName),
   });
+  // Visible text lives in the _string data field of Label and RichText; read it without invoking the string getter. Whitespace at the ends is layout noise, so compare trimmed.
+  const nodeText = (node: any, skip?: Set<any>): string | undefined => {
+    for (const component of components(node)) {
+      const name = componentName(component);
+      if (name !== 'Label' && name !== 'RichText' || skip?.has(component)) continue;
+      const value = dataProperty(component, '_string');
+      if (typeof value === 'string') return value.trim().slice(0, 2_000);
+    }
+    return undefined;
+  };
   const truncatePath = (path: string) => path.length <= 10_000 ? path : `${path.slice(0, 9_999)}…`;
   const utf8Bytes = (text: string): number => {
     let bytes = 0;
@@ -633,19 +645,8 @@ export function inspectCocos(request: BridgeRequest): unknown {
     } catch { return false; }
   };
 
-  if (request.action === 'selectEditBox') {
-    const node = findByUuid(request.uuid);
-    const edit = components(node).find(component => componentName(component) === 'EditBox');
-    if (!edit) throw new Error('Component not found');
-    // ponytail: Cocos 3.x web EditBox owns _impl._edTxt; reject unknown backends instead of typing into another input.
-    const element = edit._impl?._edTxt;
-    if (!element || element !== root.document?.activeElement || typeof element.select !== 'function') return false;
-    element.select();
-    return true;
-  }
-
-  if (request.action === 'nodeInputPoint') {
-    const node = findByUuid(request.uuid);
+  // The viewport point a tap on the node should use: the centre of its visible rectangle, narrowed by ancestor Masks.
+  const inputPointOf = (node: any): { x: number; y: number } | { reason: string } => {
     const bounds = nodeBounds(node);
     if (!bounds.available || !bounds.visible) return { reason: bounds.reason ?? 'OUTSIDE_VIEWPORT' };
     let { x, y, width, height } = bounds.clippedViewport;
@@ -679,6 +680,19 @@ export function inspectCocos(request: BridgeRequest): unknown {
       }
     }
     return { reason: 'MASKED_OR_OUTSIDE_HIT_AREA' };
+  };
+
+  if (request.action === 'nodeInputPoint') return inputPointOf(findByUuid(request.uuid));
+
+  if (request.action === 'selectEditBox') {
+    const node = findByUuid(request.uuid);
+    const edit = components(node).find(component => componentName(component) === 'EditBox');
+    if (!edit) throw new Error('Component not found');
+    // ponytail: Cocos 3.x web EditBox owns _impl._edTxt; reject unknown backends instead of typing into another input.
+    const element = edit._impl?._edTxt;
+    if (!element || element !== root.document?.activeElement || typeof element.select !== 'function') return false;
+    element.select();
+    return true;
   }
 
   if (request.action === 'runtimeInfo') {
@@ -780,16 +794,6 @@ export function inspectCocos(request: BridgeRequest): unknown {
   if (request.action === 'findNode') {
     if (![request.uuid, request.name, request.path, request.nameContains, request.componentType, request.active, request.pathPrefix, request.text, request.textContains].some(value => value !== undefined)) throw new Error('At least one node filter is required');
     const limit = Math.min(Math.max(request.limit ?? 20, 1), 100);
-    // Visible text lives in the _string data field of Label and RichText; read it without invoking the string getter. Whitespace at the ends is layout noise, so compare trimmed.
-    const nodeText = (node: any): string | undefined => {
-      for (const component of components(node)) {
-        const name = componentName(component);
-        if (name !== 'Label' && name !== 'RichText') continue;
-        const value = dataProperty(component, '_string');
-        if (typeof value === 'string') return value.trim().slice(0, 2_000);
-      }
-      return undefined;
-    };
     const wantsText = request.text !== undefined || request.textContains !== undefined;
     const matches: unknown[] = [];
     let more = false;
@@ -1626,34 +1630,14 @@ export function inspectCocos(request: BridgeRequest): unknown {
     };
   };
 
-  if (request.action === 'explainClick') {
-    // Mirrors PointerEventDispatcher: processors sorted by camera priority, then hierarchy; the first whose UITransform.hitTest
-    // passes claims the touch, and every later one never sees it. Reads state only; dispatches nothing.
-    const target = request.uuid ? findByUuid(request.uuid) : undefined;
-    let point = request.x !== undefined && request.y !== undefined ? { x: request.x, y: request.y } : undefined;
-    const reasons: string[] = [];
-    if (target) {
-      const bounds = nodeBounds(target);
-      if (!bounds.available) reasons.push(bounds.reason);
-      else if (!point) point = { x: bounds.clippedViewport.x + bounds.clippedViewport.width / 2, y: bounds.clippedViewport.y + bounds.clippedViewport.height / 2 };
-      if (target.activeInHierarchy === false) reasons.push('INACTIVE');
-      if (bounds.available && bounds.outsideViewport) reasons.push('OUTSIDE_VIEWPORT');
-      const size = is2 ? dataProperty(target, '_contentSize') : dataProperty(components(target).find(component => componentName(component) === 'UITransform') ?? {}, '_contentSize');
-      if (size && (Number(size.width) === 0 || Number(size.height) === 0)) reasons.push('ZERO_SIZE');
-      const button = components(target).find(component => componentName(component) === 'Button');
-      if (button && (dataProperty(button, '_interactable') ?? dataProperty(button, '_N$interactable')) === false) reasons.push('BUTTON_NOT_INTERACTABLE');
-      if (button && dataProperty(button, '_enabled') === false) reasons.push('BUTTON_DISABLED');
-      const processor = dataProperty(target, '_eventProcessor');
-      // 2.x registers touch and mouse handlers as per-node listeners.
-      const listens = is2 ? !!dataProperty(target, '_touchListener') || !!dataProperty(target, '_mouseListener') : !!processor && (dataProperty(processor, 'shouldHandleEventTouch') === true || dataProperty(processor, 'shouldHandleEventMouse') === true);
-      if (!listens && !button) reasons.push('NO_TOUCH_LISTENER');
-    }
-    if (!point) return { version, ...(target ? { target: { ...summary(target) } } : {}), clickable: false, reasons: reasons.length ? reasons : ['NO_POINT'] };
-    const canvas = cc.game?.canvas ?? root.document?.querySelector('#GameCanvas');
-    if (typeof HTMLCanvasElement === 'undefined' || !(canvas instanceof HTMLCanvasElement)) return { version, clickable: false, reasons: [...reasons, 'NO_CANVAS'] };
-    const screenPoint = inputScreenPoint(point);
-    // The global cc namespace does not expose the input singleton, so rebuild the dispatcher's order from the scene:
-    // higher camera priority first, then reverse pre-order (later siblings and descendants before what they cover).
+  const zeroSize = (node: any): boolean => {
+    const size = is2 ? dataProperty(node, '_contentSize') : dataProperty(components(node).find(component => componentName(component) === 'UITransform') ?? {}, '_contentSize');
+    return !!size && (Number(size.width) === 0 || Number(size.height) === 0);
+  };
+  // Touch listeners in the order the engine offers them a touch. The global cc namespace does not expose the input singleton, so
+  // rebuild the dispatcher's order from the scene: higher camera priority first, then reverse pre-order (later siblings and
+  // descendants before what they cover).
+  const touchCandidates = (): Array<{ node: any; order: number; camera: number; windowId: number }> => {
     const candidates: Array<{ node: any; order: number; camera: number; windowId: number }> = [];
     let order = 0;
     walk(node => {
@@ -1676,7 +1660,132 @@ export function inspectCocos(request: BridgeRequest): unknown {
       } catch { camera = 0; }
       candidates.push({ node, order, camera, windowId });
     });
-    const sorted = candidates.sort((a, b) => b.camera - a.camera || b.order - a.order);
+    return candidates.sort((a, b) => b.camera - a.camera || b.order - a.order);
+  };
+
+  if (request.action === 'listInteractables') {
+    const limit = Math.min(Math.max(request.limit ?? 100, 1), 200);
+    const isA = (component: any, type: string): boolean => typeof cc[type] === 'function' && component instanceof cc[type] || componentName(component) === type;
+    // Toggle extends Button, so it is asked first.
+    const kindOf = (component: any) => ['Toggle', 'Button', 'EditBox', 'Slider'].find(type => isA(component, type));
+    const enabled = (component: any) => dataProperty(component, '_enabled') !== false;
+    const interactable = (component: any) => (dataProperty(component, '_interactable') ?? dataProperty(component, '_N$interactable')) !== false;
+    const field = (component: any, name: string) => dataProperty(component, `_${name}`) ?? dataProperty(component, name) ?? dataProperty(component, `_N$${name}`);
+    const blocksInput = (node: any) => components(node).some(component => enabled(component) && isA(component, 'BlockInputEvents'));
+    // ponytail: only these engine components are known to stop propagation; a custom listener calling stopPropagation is not detected.
+    const stopper = (node: any): string | undefined => {
+      if (blocksInput(node)) return 'BLOCKED_BY_BLOCK_INPUT_EVENTS';
+      return components(node).some(component => {
+        const kind = enabled(component) ? kindOf(component) : undefined;
+        return !!kind && (kind === 'EditBox' || kind === 'Slider' || interactable(component));
+      }) ? 'COVERED_BY_OTHER_NODE' : undefined;
+    };
+
+    const found: Array<{ node: any; path: string; controls: any[] }> = [];
+    // Labels that mirror what was typed into an EditBox, wherever they sit in the scene; never reported as text.
+    const typed = new Set<any>();
+    const traversal = walk((node, path) => {
+      const controls = components(node).filter(kindOf);
+      for (const control of controls) if (isA(control, 'EditBox')) typed.add(field(control, 'textLabel'));
+      if (controls.length && (request.pathPrefix === undefined || path.startsWith(request.pathPrefix))) found.push({ node, path, controls });
+    });
+    const controlText = (node: any): string | undefined => {
+      const edit = components(node).find(component => isA(component, 'EditBox'));
+      if (edit) {
+        // Placeholder only: the box's string, its text label and anything under it can hold what the user typed.
+        const label = field(edit, 'placeholderLabel');
+        const value = label && !typed.has(label) ? dataProperty(label, '_string') : undefined;
+        return typeof value === 'string' ? value.trim() : undefined;
+      }
+      // Nearest label first; a nested control's label names that control, not this one.
+      const queue = [node];
+      for (let index = 0; index < queue.length && index < 200; index++) {
+        const text = nodeText(queue[index], typed);
+        if (text) return text;
+        for (const child of children(queue[index])) if (child.activeInHierarchy !== false && !components(child).some(kindOf)) queue.push(child);
+      }
+      return undefined;
+    };
+
+    const candidates = touchCandidates();
+    const listening = new Set(candidates.map(candidate => candidate.node));
+    // Why a tap at the point would not reach the node, or undefined when it does.
+    const touchReason = (node: any, point: { x: number; y: number }): string | undefined => {
+      const screen = inputScreenPoint(point);
+      const claimer = candidates.find(candidate => inputHitTest(candidate.node, screen, candidate.windowId))?.node;
+      if (!claimer) return listening.has(node) ? 'HIT_TEST_FAILED' : 'NO_TOUCH_LISTENER';
+      let stopped: string | undefined;
+      let current = claimer;
+      for (let depth = 0; current && current !== node && depth < 200; current = current.parent, depth++) stopped ??= stopper(current);
+      if (current !== node) return blocksInput(claimer) ? 'BLOCKED_BY_BLOCK_INPUT_EVENTS' : 'COVERED_BY_OTHER_NODE';
+      return stopped;
+    };
+
+    const nodes: unknown[] = [];
+    const blocked: Record<string, number> = {};
+    const reasons = new Set<string>(traversal.truncated ? ['NODE_LIMIT'] : []);
+    let total = 0;
+    let bytes = 0;
+    for (const { node, path, controls } of found) {
+      const usable = controls.find(component => enabled(component) && interactable(component));
+      const control = usable ?? controls[0];
+      const type = kindOf(control)!;
+      let reason: string | undefined = node.activeInHierarchy === false ? 'INACTIVE'
+        : usable ? (zeroSize(node) ? 'ZERO_SIZE' : undefined)
+          : enabled(control) ? 'BUTTON_NOT_INTERACTABLE'
+            : type === 'Button' || type === 'Toggle' ? 'BUTTON_DISABLED' : 'COMPONENT_DISABLED';
+      let point: { x: number; y: number } | undefined;
+      if (!reason) {
+        const input = inputPointOf(node);
+        if ('reason' in input) reason = input.reason;
+        else {
+          point = input;
+          reason = touchReason(node, input);
+        }
+      }
+      if (reason) {
+        blocked[reason] = (blocked[reason] ?? 0) + 1;
+        continue;
+      }
+      total++;
+      if (nodes.length >= limit) { reasons.add('NODE_LIMIT'); continue; }
+      if (reasons.has('RESPONSE_LIMIT')) continue;
+      const text = controlText(node)?.slice(0, 200);
+      const item = { uuid: String(node.uuid ?? ''), path, type, ...(text ? { text } : {}), point };
+      // ponytail: stops near 65 KB like semanticSnapshot, so runBridge never drops the whole list; page with pathPrefix.
+      bytes += utf8Bytes(JSON.stringify(item));
+      if (bytes > 65_000) reasons.add('RESPONSE_LIMIT');
+      else nodes.push(item);
+    }
+    return { version, nodes, total, blocked, truncated: reasons.size > 0, truncationReasons: [...reasons] };
+  }
+
+  if (request.action === 'explainClick') {
+    // Mirrors PointerEventDispatcher: processors sorted by camera priority, then hierarchy; the first whose UITransform.hitTest
+    // passes claims the touch, and every later one never sees it. Reads state only; dispatches nothing.
+    const target = request.uuid ? findByUuid(request.uuid) : undefined;
+    let point = request.x !== undefined && request.y !== undefined ? { x: request.x, y: request.y } : undefined;
+    const reasons: string[] = [];
+    if (target) {
+      const bounds = nodeBounds(target);
+      if (!bounds.available) reasons.push(bounds.reason);
+      else if (!point) point = { x: bounds.clippedViewport.x + bounds.clippedViewport.width / 2, y: bounds.clippedViewport.y + bounds.clippedViewport.height / 2 };
+      if (target.activeInHierarchy === false) reasons.push('INACTIVE');
+      if (bounds.available && bounds.outsideViewport) reasons.push('OUTSIDE_VIEWPORT');
+      if (zeroSize(target)) reasons.push('ZERO_SIZE');
+      const button = components(target).find(component => componentName(component) === 'Button');
+      if (button && (dataProperty(button, '_interactable') ?? dataProperty(button, '_N$interactable')) === false) reasons.push('BUTTON_NOT_INTERACTABLE');
+      if (button && dataProperty(button, '_enabled') === false) reasons.push('BUTTON_DISABLED');
+      const processor = dataProperty(target, '_eventProcessor');
+      // 2.x registers touch and mouse handlers as per-node listeners.
+      const listens = is2 ? !!dataProperty(target, '_touchListener') || !!dataProperty(target, '_mouseListener') : !!processor && (dataProperty(processor, 'shouldHandleEventTouch') === true || dataProperty(processor, 'shouldHandleEventMouse') === true);
+      if (!listens && !button) reasons.push('NO_TOUCH_LISTENER');
+    }
+    if (!point) return { version, ...(target ? { target: { ...summary(target) } } : {}), clickable: false, reasons: reasons.length ? reasons : ['NO_POINT'] };
+    const canvas = cc.game?.canvas ?? root.document?.querySelector('#GameCanvas');
+    if (typeof HTMLCanvasElement === 'undefined' || !(canvas instanceof HTMLCanvasElement)) return { version, clickable: false, reasons: [...reasons, 'NO_CANVAS'] };
+    const screenPoint = inputScreenPoint(point);
+    const sorted = touchCandidates();
     const hits: Array<Record<string, unknown>> = [];
     let claimer: any;
     for (const { node, windowId } of sorted) {
@@ -2157,6 +2266,81 @@ export function inspectCocos(request: BridgeRequest): unknown {
       explanations,
       viewport: bounds.available ? bounds.viewport : { reason: bounds.reason },
       componentTypes: own.slice(0, 50).map(componentName),
+    };
+  }
+
+  if (request.action === 'activity') {
+    // What wait_stable waits on. ponytail: reads AnimationState and tween action fields by data property, verified on 3.8.8;
+    // anything else is listed as unrecognized instead of guessed. A category prefix before ':' marks it not fully checked.
+    const unrecognized = new Set<string>();
+    let animations = 0;
+    let tweens = 0;
+    let looping = 0;
+    // Tween.repeatForever after other steps builds Repeat(action, Number.MAX_SAFE_INTEGER): finite on paper, so
+    // anything longer than about three years (or that many repeats) is endless.
+    const endless = 1e8;
+    const traversal = walk(node => {
+      for (const component of components(node)) {
+        const type = componentName(component);
+        if (type.endsWith('AnimationController')) { unrecognized.add('animations: AnimationController state machine'); continue; }
+        const states = dataProperty(component, '_nameToState');
+        if (states === undefined && type !== 'Animation' && type !== 'SkeletalAnimation') continue;
+        if (is2 || !states || typeof states !== 'object') { unrecognized.add(is2 ? 'animations: 2.x Animation component' : 'animations: Animation component without readable states'); continue; }
+        for (const state of Object.values(states) as any[]) {
+          const playing = dataProperty(state, '_isPlaying');
+          const paused = dataProperty(state, '_isPaused');
+          const speed = dataProperty(state, '_speed');
+          const repeats = dataProperty(state, '_repeatCount');
+          if (playing === false || paused === true || speed === 0) continue;
+          if (playing !== true || paused !== false || typeof speed !== 'number' || typeof repeats !== 'number' || Number.isNaN(repeats)) unrecognized.add('animations: unknown animation state shape');
+          else if (repeats < endless) animations++;
+          else looping++;
+        }
+      }
+    });
+    if (traversal.truncated) unrecognized.add('animations: scene walk truncated, not fully checked');
+    if (is2) {
+      const hash = dataProperty(cc.director?.getActionManager?.() ?? {}, '_hashTargets');
+      if (!hash || typeof hash !== 'object') unrecognized.add('tweens: action manager not found');
+      else if (Object.keys(hash).length) unrecognized.add('tweens: 2.x running actions');
+    } else {
+      const systems = dataProperty(cc.director ?? {}, '_systems');
+      const system = Array.isArray(systems) ? systems.find(candidate => candidate && dataProperty(candidate, 'actionMgr')) : undefined;
+      const hash = dataProperty(dataProperty(system ?? {}, 'actionMgr') ?? {}, '_hashTargets');
+      if (!(hash instanceof Map)) unrecognized.add('tweens: tween action manager not found');
+      else {
+        let seen = 0;
+        all: for (const element of hash.values()) {
+          if (++seen > 5_000) break;
+          const paused = dataProperty(element ?? {}, 'paused');
+          const actions = dataProperty(element ?? {}, 'actions');
+          if (paused === true) continue;
+          if (paused !== false || !Array.isArray(actions)) { unrecognized.add('tweens: unknown tween target shape'); continue; }
+          for (const action of actions) {
+            if (++seen > 5_000) break all;
+            if (!action) continue;
+            const stopped = dataProperty(action, '_paused');
+            const duration = dataProperty(action, '_duration');
+            if (stopped === true || dataProperty(action, '_speed') === 0) continue;
+            if (stopped !== false || typeof duration !== 'number' || Number.isNaN(duration)) unrecognized.add('tweens: unknown action shape');
+            else if (duration < endless) tweens++;
+            else looping++;
+          }
+        }
+        if (seen > 5_000) unrecognized.add('tweens: too many actions, not fully checked');
+      }
+    }
+    const loading = dataProperty(cc.director, '_loadingScene');
+    if (typeof loading !== 'string') unrecognized.add('sceneLoading: director._loadingScene not found');
+    return {
+      version,
+      sceneUuid: String(scene.uuid ?? ''),
+      paused: typeof cc.director.isPaused === 'function' && Boolean(cc.director.isPaused()),
+      loadingScene: typeof loading === 'string' ? loading.slice(0, 200) : '',
+      animations,
+      tweens,
+      looping,
+      unrecognized: [...unrecognized],
     };
   }
 

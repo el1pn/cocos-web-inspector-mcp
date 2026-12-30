@@ -627,7 +627,14 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     const togglePath = '/InspectorTest/Canvas/Panel/TestToggle';
     const toggleState = () => call(client, 'cocos_get_properties', { pageUrl, path: togglePath, componentType: 'Toggle', maxDepth: 0 }).then(result => result.properties.isChecked);
     const checkedBeforeExplain = await toggleState();
+    const interactables = () => call(client, 'cocos_list_interactables', { pageUrl, pathPrefix: '/InspectorTest/Canvas/Panel' });
+    const listed = await interactables();
+    const entry = (name: string) => listed.nodes.find((node: { path: string }) => node.path === `/InspectorTest/Canvas/Panel/${name}`);
+    assert.equal(entry('TestToggle')?.type, 'Toggle', JSON.stringify(listed));
+    assert.equal(entry('TestButton')?.type, 'Button', JSON.stringify(listed));
     const open = await call(client, 'cocos_explain_click', { pageUrl, path: togglePath });
+    assert.deepEqual(entry('TestToggle').point, open.point, 'the listed point is the one explain_click resolves');
+    assert.equal(await toggleState(), checkedBeforeExplain, 'list_interactables must not tap');
     assert.equal(open.clickable, true, JSON.stringify(open));
     assert.equal(open.claimedBy.path, '/InspectorTest/Canvas/Panel/TestToggle');
     assert.equal(await toggleState(), checkedBeforeExplain, 'explain_click must not tap');
@@ -644,12 +651,17 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.equal(blocked.clickable, false, JSON.stringify(blocked));
     assert.deepEqual(blocked.reasons, ['BLOCKED_BY_BLOCK_INPUT_EVENTS'], JSON.stringify(blocked));
     assert.equal(blocked.claimedBy.path, '/InspectorTest/Canvas/Panel/Shield');
+    const shielded = await interactables();
+    assert.deepEqual(shielded.nodes, [], JSON.stringify(shielded));
+    assert.equal(shielded.blocked.BLOCKED_BY_BLOCK_INPUT_EVENTS, listed.total, JSON.stringify(shielded));
     await page.evaluate(() => (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('Shield').destroy());
     const buttonPath = '/InspectorTest/Canvas/Panel/TestButton';
     const buttonComponent = (await call(client, 'cocos_get_components', { pageUrl, path: buttonPath })).components.find((item: { type: string }) => item.type === 'Button').uuid as string;
     await call(client, 'cocos_set_property', { pageUrl, path: buttonPath, componentUuid: buttonComponent, key: 'interactable', value: false }).catch(() => undefined);
     await page.evaluate(() => { (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('TestButton').getComponent('cc.Button').interactable = false; });
     assert.ok((await call(client, 'cocos_explain_click', { pageUrl, path: buttonPath })).reasons.includes('BUTTON_NOT_INTERACTABLE'));
+    const greyed = await interactables();
+    assert.deepEqual([greyed.total, greyed.blocked.BUTTON_NOT_INTERACTABLE], [listed.total - 1, 1], JSON.stringify(greyed));
     await page.evaluate(() => { (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('Panel').getChildByName('TestButton').getComponent('cc.Button').interactable = true; });
     const atPoint = await call(client, 'cocos_explain_click', { pageUrl, x: open.point.x, y: open.point.y });
     assert.equal(atPoint.claimedBy.path, open.claimedBy.path, 'a viewport point resolves the same claimer');
@@ -748,6 +760,34 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.ok(animations.tweens.some((tween: { target: { uuid?: string } }) => tween.target.uuid === tweenTarget), JSON.stringify(animations.tweens));
     assert.ok(animations.counts.tweenActions >= 1);
     await page.evaluate(() => (globalThis as any).cc.director.getScene().getChildByName('Canvas').getChildByName('TweenProbe').destroy());
+
+    // wait_stable: a real finite tween holds it; repeatForever does not, alone or after another step (a huge finite repeat).
+    await page.evaluate(() => {
+      const { cc } = globalThis as any;
+      const canvas = cc.director.getScene().getChildByName('Canvas');
+      const probe = (name: string) => { const node = new cc.Node(name); canvas.addChild(node); return node; };
+      cc.tween(probe('SettleProbe')).to(1.5, { scale: new cc.Vec3(2, 2, 2) }).start();
+      cc.tween(probe('SpinProbe')).by(0.2, { angle: 90 }).repeatForever().start();
+      cc.tween(probe('LateSpinProbe')).delay(0.1).by(0.2, { angle: 90 }).repeatForever().start();
+    });
+    const settled = await call(client, 'cocos_run_steps', { pageUrl, steps: [
+      { do: 'wait_stable', quietMs: 300, timeoutMs: 8_000 },
+      { do: 'wait_for', mode: 'all', conditions: [{ on: 'node', path: '/InspectorTest/Canvas/SettleProbe', until: 'active' }, { on: 'node', path: '/InspectorTest/Canvas/Missing', until: 'gone' }] },
+    ] });
+    assert.equal(settled.completed, true, JSON.stringify(settled));
+    // Tween action fields are verified on 3.8.8 only; older builds must say so instead of guessing.
+    if (version === '3.8.8') {
+      assert.ok(settled.steps[0].ms >= 700, `the finite tween did not hold wait_stable: ${settled.steps[0].ms} ms`);
+      assert.equal(settled.steps[0].value.looping, 2, JSON.stringify(settled));
+      assert.deepEqual(settled.steps[0].value.checked, ['scene', 'sceneLoading', 'animations', 'tweens', 'network'], JSON.stringify(settled));
+    } else {
+      assert.deepEqual(settled.steps[0].value.notChecked, ['tweens: unknown action shape'], JSON.stringify(settled));
+    }
+    assert.equal(settled.steps[1].value.matched.length, 2);
+    await page.evaluate(() => {
+      const canvas = (globalThis as any).cc.director.getScene().getChildByName('Canvas');
+      for (const name of ['SettleProbe', 'SpinProbe', 'LateSpinProbe']) canvas.getChildByName(name).destroy();
+    });
 
     // Frame profile samples real frames.
     const profile = await call(client, 'cocos_frame_profile', { pageUrl, frames: 20, timeoutMs: 8_000 });
@@ -1017,10 +1057,25 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     if (path.startsWith('/hold')) { held.set(path, () => response.end('released')); return; }
     if (path.startsWith('/partial')) { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"a":'); return; }
     if (path.startsWith('/reset')) { request.socket.destroy(); return; }
+    if (path.startsWith('/redirect')) { response.writeHead(302, { location: '/nocontent' }).end(); return; }
+    if (path.startsWith('/nocontent')) { response.writeHead(204).end(); return; }
     if (path.startsWith('/missing')) { response.writeHead(404).end(); return; }
     if (path.startsWith('/api/')) { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"level":7}'); return; }
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end('<p>ok</p>');
+  });
+  // Just enough WebSocket: accept the handshake and answer every client message with a short text frame.
+  const upgraded = new Set<import('node:stream').Duplex>();
+  const reply = Buffer.from('42["auth",{"token":{"v":"received-secret"}}]');
+  httpServer.on('upgrade', (request, socket) => {
+    upgraded.add(socket);
+    socket.on('error', () => undefined);
+    socket.on('data', (data: Buffer) => {
+      if ((data[0]! & 0x0f) === 8) socket.end();
+      else socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+    });
+    const accept = createHash('sha1').update(`${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   });
   const pageUrl = `http://127.0.0.1:${await listen(httpServer)}/`;
   const cdpPort = await reservePort();
@@ -1046,8 +1101,63 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
     launched = await launchBrowser(cdpPort, profileRoot);
     const page = launched.context.pages()[0] ?? await launched.context.newPage();
     await page.goto(pageUrl);
+    // Opens a socket, sends a secret, and resolves once the server's answer arrives.
+    const openSocket = (name: string) => page.evaluate(name => new Promise<void>((done, fail) => {
+      const socket = new WebSocket(`ws://${location.host}/ws?name=${name}&token=url-secret`);
+      (globalThis as any).lastSocket = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ password: 'sent-secret' }));
+      socket.onmessage = () => done();
+      socket.onerror = () => fail(new Error('socket failed'));
+    }), name);
+    await openSocket('early');
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     await list('nothing'); // attach the server so it records what follows
+    const sockets = async (): Promise<Array<Record<string, any>>> => (await timed('cocos_network_requests', { resourceType: 'websocket' }, 4_000)).requests;
+    await page.evaluate(() => new Promise<void>(done => {
+      const socket = (globalThis as any).lastSocket as WebSocket;
+      socket.onmessage = () => done();
+      socket.send('after attach');
+    }));
+    assert.deepEqual(await sockets(), [], 'a socket opened before attach is not seen');
+
+    await t.test('web socket frames are redacted; a reload ends sockets and a hash change does not', async () => {
+      await page.goto(pageUrl);
+      // The test drives Chromium over its own CDP client, so the server can lag the page by a few events.
+      const until = async (done: (rows: Array<Record<string, any>>) => boolean) => {
+        let rows = await sockets();
+        for (let attempt = 0; attempt < 60 && !done(rows); attempt++) { await sleep(50); rows = await sockets(); }
+        return rows;
+      };
+      await openSocket('first');
+      const rows = await until(rows => rows[0]?.frames === 2);
+      assert.equal(rows.length, 1, JSON.stringify(rows));
+      const first = rows[0]!;
+      assert.deepEqual([first.method, first.status, first.frames, first.durationMs], ['GET', 101, 2, undefined]);
+      assert.ok(first.url.startsWith('ws://127.0.0.1:') && first.url.includes('name=first'), first.url);
+      const detail = await timed('cocos_network_request', { id: first.id, includeBody: true }, 4_000);
+      assert.deepEqual(detail.frames.map((frame: { direction: string; data: string }) => [frame.direction, frame.data]), [['sent', '{"password":"[redacted]"}'], ['received', '42["auth",{"token":"[redacted]"}]']]);
+      assert.doesNotMatch(JSON.stringify([rows, detail]), /url-secret|sent-secret|received-secret/);
+
+      await page.evaluate(() => { location.hash = 'lobby'; history.pushState(null, '', '/pushed'); });
+      await sleep(300);
+      assert.equal((await sockets())[0]!.durationMs, undefined, 'still open');
+      assert.equal(await page.evaluate(() => (globalThis as any).lastSocket.readyState), 1);
+      await page.reload();
+      assert.equal(typeof (await until(rows => rows[0]?.durationMs !== undefined))[0]!.durationMs, 'number', 'ended by the reload');
+      await openSocket('second');
+      await page.evaluate(() => { location.hash = 'table'; });
+      await sleep(300);
+      const after = await until(rows => rows[1]?.frames === 2);
+      assert.deepEqual(after.map(row => [/name=(\w+)/.exec(row.url)?.[1], row.durationMs === undefined, row.frames]), [['first', false, 2], ['second', true, 2]]);
+      assert.equal(after[0]!.id, first.id);
+      // wait_frame: only frames that arrive after the flow started count, here sent by the page mid-flow.
+      await page.evaluate(() => { setTimeout(() => (globalThis as any).lastSocket.send('mid flow'), 500); });
+      const waited = await flow([{ do: 'wait_frame', urlContains: 'name=second', direction: 'received', textContains: '"auth"', timeoutMs: 5_000 }]);
+      assert.equal(waited.completed, true, JSON.stringify(waited));
+      assert.equal(waited.steps[0].value.data, '42["auth",{"token":"[redacted]"}]');
+      assert.ok(waited.steps[0].ms >= 300, 'the answer from before the flow is not reused');
+      assert.doesNotMatch(JSON.stringify(waited), /url-secret|received-secret/);
+    });
     const fire = async (path: string) => {
       await page.evaluate(url => { void fetch(url).then(response => response.text()).catch(() => undefined); }, path);
       await sleep(300);
@@ -1085,6 +1195,33 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
       const during = await flow([waitStep('/hold?during', 2_000)], {}, 6_000);
       assert.equal(during.completed, false);
       assert.match(during.steps[0].reason, /No request containing "\/hold\?during" completed/);
+    });
+
+    await t.test('wait_stable is held by a request hung since before the flow, unless ignored', async () => {
+      await page.goto(pageUrl);
+      await fire('/hold?stable');
+      // This page is not a game: a minimal runtime is enough for the network half of wait_stable.
+      const installRuntime = () => page.evaluate(() => { (globalThis as any).cc = { ENGINE_VERSION: '3.8.8', director: { getScene: () => ({ uuid: 'scene' }), isPaused: () => false, _loadingScene: '' } }; });
+      await installRuntime();
+      // A history push keeps the document, so its requests still count.
+      await page.evaluate(() => history.pushState(null, '', location.href));
+      const stable = { do: 'wait_stable', quietMs: 200, timeoutMs: 1_000 };
+      const blocked = await flow([stable], {}, 4_000);
+      assert.equal(blocked.completed, false);
+      assert.match(blocked.steps[0].reason, /pending request\(s\): .*\/hold\?/);
+      const ignored = await flow([{ ...stable, ignoreUrl: '/hold' }], {}, 4_000);
+      assert.equal(ignored.completed, true, JSON.stringify(ignored));
+      // A redirected navigation that ends in 204 keeps the old document, and its requests, alive.
+      const stayed = page.waitForResponse(response => response.status() === 204);
+      await page.evaluate(() => { location.href = '/redirect'; });
+      await stayed;
+      const kept = await flow([stable], {}, 4_000);
+      assert.match(kept.steps[0].reason ?? '', /pending request\(s\): .*\/hold\?stable/, JSON.stringify(kept));
+      // Chrome reports nothing more for requests of a replaced document, so a reload must release them.
+      await page.reload();
+      await installRuntime();
+      const reloaded = await flow([stable], {}, 4_000);
+      assert.equal(reloaded.completed, true, JSON.stringify(reloaded));
     });
 
     await t.test('a request pending across a reload', async () => {
@@ -1188,6 +1325,7 @@ test('live Chromium network tools never hang on unanswered requests or unfinishe
   } finally {
     await Promise.allSettled([client.close(), server.close(), browserConnection.close(), launched?.context.close() ?? Promise.resolve()]);
     httpServer.closeAllConnections();
+    upgraded.forEach(socket => socket.destroy());
     await closeServer(httpServer).catch(() => undefined);
     await rm(profileRoot, { recursive: true, force: true });
   }
@@ -1281,6 +1419,8 @@ test('live Chromium inspects the Cocos 2.4.15 fixture through the read-only 2.x 
     assert.equal(click.clickable, true, JSON.stringify(click));
     assert.equal(click.claimedBy.name, 'PlayButton');
     const miss = await call(client, 'cocos_explain_click', { pageUrl, x: 1, y: 1 });
+    const controls = await call(client, 'cocos_list_interactables', { pageUrl });
+    assert.deepEqual(controls.nodes.map((node: any) => [node.uuid, node.type, node.point]), [[playButton.uuid, 'Button', click.point]], JSON.stringify(controls));
     assert.equal(miss.claimedBy, null, JSON.stringify(miss));
 
     const visibility = await call(client, 'cocos_explain_visibility', { pageUrl, uuid: playButton.uuid });
