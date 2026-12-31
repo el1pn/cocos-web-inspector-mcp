@@ -10,6 +10,8 @@ All notable changes are documented here.
 - WebSocket capture on web builds: `cocos_network_requests` lists sockets with their frame count, and `cocos_network_request` with `includeBody` returns the last 50 frames, redacted. Sockets opened before the server attached are not seen.
 - `cocos_run_steps` has a `wait_frame` step (web and native, needs `--allow-browser-data`) that waits for a WebSocket frame sent or received after the flow started, filtered by URL, direction, and text or regex on the redacted frame.
 - `cocos_run_steps` has two new steps. `wait_for` waits until any or all of up to 5 node, property, or network conditions match. `wait_stable` waits until finite animations and tweens, scene loads, and, with `--allow-browser-data`, pending requests stay quiet for `quietMs`; it lists what it could not check, which includes running tweens on 3.7.4 and 3.8.3.
+- `cocos_run_steps` takes `evidence: true` (web and native). A failed flow then also returns a screenshot, scene info, reachable interactables, an explanation of the failed node, and, with `--allow-browser-data`, failed or pending requests and recent WebSocket frames. Without the flag the result is unchanged.
+- `--baseline-dir <path>` adds screenshot comparison (web and native): `cocos_save_baseline` stores a PNG of the canvas, screen, or one node, `cocos_compare_screenshot` and the `assert_screenshot` step of `cocos_run_steps` compare with it and return the differing pixels, their bounds, and a diff image. Masks by node or rectangle exclude changing regions and keep them out of the file.
 
 ### Fixed
 

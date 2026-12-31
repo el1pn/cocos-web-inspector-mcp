@@ -19,7 +19,10 @@ export type InspectorErrorCode =
   | 'OUTPUT_TRUNCATED'
   | 'REQUEST_NOT_FOUND'
   | 'BROWSER_DATA_DISABLED'
-  | 'EVALUATE_TIMEOUT';
+  | 'EVALUATE_TIMEOUT'
+  | 'BASELINE_DISABLED'
+  | 'BASELINE_EXISTS'
+  | 'BASELINE_ERROR';
 
 export class InspectorError extends Error {
   constructor(readonly code: InspectorErrorCode, message: string) {
