@@ -9,7 +9,7 @@ import { runInNewContext } from 'node:vm';
 import { crc32, gzipSync, inflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection } from '../src/browser.js';
+import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection, InspectorError } from '../src/browser.js';
 import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, sceneDeadline, typeText } from '../src/bridge.js';
 import { documentRequestId, networkRequest, networkRequests, recordedSockets, recordRequests, redactBody, redactFrame, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
 import { BudgetExpired, cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, nativeSocketFrames, parseCocosLogcat } from '../src/native.js';
@@ -1352,6 +1352,86 @@ test('MCP omits runtime mutation tools by default', async () => {
     for (const args of [{ uuid: 'x', path: '/Scene/X' }, { maxDepth: 21 }, { maxNodes: 0 }, { unknown: true }]) assert.equal((await client.callTool({ name: 'cocos_observe_changes', arguments: args })).isError, true);
   } finally {
     await Promise.allSettled([client.close(), server.close(), browser.close()]);
+  }
+});
+
+test('MCP get_node_bounds reads several targets, reports bad ones per item, and fails on anything else', async t => {
+  const seen: string[] = [];
+  let broken: Error | undefined;
+  let now = Date.now();
+  let cost = 0;
+  t.mock.method(Date, 'now', () => now);
+  const page: any = {
+    url: () => 'http://localhost:3000',
+    evaluate: async (_fn: unknown, request: any) => {
+      seen.push(request.uuid ?? request.path);
+      now += cost;
+      if (request.action === 'findNode') return { matches: request.path === '/S/Missing' ? [] : request.path === '/S/Twice' ? [{ uuid: 'x' }, { uuid: 'y' }] : [{ uuid: 'by-path' }] };
+      if (request.uuid === 'gone') throw new Error('page.evaluate: Error: Node not found\n    at inspectCocos');
+      if (request.uuid === 'boom' && broken) throw broken;
+      return { version: '3.8.8', uuid: request.uuid, available: true };
+    },
+  };
+  const server = createServer({ page: async () => page, close: async () => {} } as any);
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const call = async (arguments_: Record<string, unknown>) => client.callTool({ name: 'cocos_get_node_bounds', arguments: arguments_ }) as Promise<any>;
+  const bounds = (uuid: string) => ({ version: '3.8.8', uuid, available: true });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const single = await call({ uuid: 'a' });
+    assert.deepEqual(single.content, [{ type: 'text', text: JSON.stringify(bounds('a')) }]);
+    assert.deepEqual(single.structuredContent, bounds('a'));
+    const mixed = await call({ targets: [{ uuid: 'a' }, { path: '/S/Missing' }, { path: '/S/Ok', uuid: '' }, { path: '/S/Twice' }, { uuid: 'gone' }, { uuid: 'b' }] });
+    assert.equal(mixed.isError, undefined);
+    assert.equal(mixed.structuredContent.failed, 3);
+    assert.deepEqual(mixed.structuredContent.results, [
+      { i: 0, ...bounds('a') },
+      { i: 1, error: { code: 'NODE_NOT_FOUND', message: 'Node not found' } },
+      { i: 2, ...bounds('by-path') },
+      { i: 3, error: { code: 'AMBIGUOUS_NODE', message: 'Path matches 2 nodes; pass one uuid: x, y' } },
+      { i: 4, error: { code: 'NODE_NOT_FOUND', message: 'Node not found' } },
+      { i: 5, ...bounds('b') },
+    ]);
+    assert.doesNotMatch(mixed.content[0].text, /\/S\//);
+    const none = await call({ targets: [{ uuid: 'gone' }] });
+    assert.deepEqual([none.isError, none.structuredContent.failed], [undefined, 1]);
+    seen.length = 0;
+    for (const args of [
+      { targets: [{ uuid: 'a' }], uuid: 'a' },
+      { targets: [{ uuid: 'a' }], path: '/S/Ok' },
+      { targets: [] },
+      { targets: Array.from({ length: 11 }, () => ({ uuid: 'a' })) },
+      { targets: [{ uuid: 'a', extra: 1 }] },
+      { targets: [{ uuid: 'a', path: '/S/Ok' }] },
+      { targets: [{}] },
+      { targets: ['a'] },
+      { targets: '' },
+      {},
+    ]) assert.equal((await call(args)).isError, true, JSON.stringify(args));
+    assert.equal(seen.length, 0);
+    for (const [error, code] of [
+      [new InspectorError('EVALUATE_TIMEOUT', 'late'), 'EVALUATE_TIMEOUT'],
+      [new Error('page.evaluate: Error: Active Cocos scene not found'), 'SCENE_NOT_READY'],
+      [new Error('Target page has been closed'), 'CDP_UNAVAILABLE'],
+    ] as const) {
+      broken = error;
+      seen.length = 0;
+      // The scene wait of runBridge needs a moving clock to give up.
+      cost = code === 'SCENE_NOT_READY' ? 10_000 : 0;
+      const failed = await call({ targets: [{ uuid: 'boom' }, { uuid: 'later' }] });
+      assert.deepEqual([failed.isError, failed.structuredContent.code, failed.structuredContent.results], [true, code, undefined]);
+      assert.equal(seen.includes('later'), false);
+    }
+    // One budget for the whole call, path lookups included: two 30 s reads spend it.
+    broken = undefined;
+    cost = 30_000;
+    seen.length = 0;
+    const slow = await call({ targets: [{ path: '/S/Ok' }, { uuid: 'later' }] });
+    assert.equal(slow.structuredContent.code, 'EVALUATE_TIMEOUT');
+    assert.deepEqual(seen, ['/S/Ok', 'by-path']);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
   }
 });
 

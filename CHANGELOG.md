@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Added
+
+- `cocos_get_node_bounds` accepts `targets` (1 to 10 of `{uuid}` or `{path}`) to read several nodes in one call. Missing or ambiguous nodes are reported per item.
+
 ## 2.9.1
 
 ### Added
