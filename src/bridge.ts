@@ -356,7 +356,12 @@ async function emulateDeviceSerial(page: Page, request: EmulationRequest): Promi
   const current = emulations.get(page);
   const before = current?.state ?? {};
   let after: EmulationState = {};
-  if (request.reset) {
+  const { preset, width, height, deviceScaleFactor, mobile, orientation, cpuSlowdown, network, latencyMs, downloadKbps, uploadKbps } = request;
+  // Reapplying the stored state, or none, would override emulation that another CDP client set on this page.
+  const reloadOnly = request.reload && !request.reset && [preset, width, height, deviceScaleFactor, mobile, orientation, cpuSlowdown, network, latencyMs, downloadKbps, uploadKbps].every(value => value === undefined);
+  if (reloadOnly) {
+    after = before;
+  } else if (request.reset) {
     if (current) {
       try {
         await applyEmulation(current.session, {});

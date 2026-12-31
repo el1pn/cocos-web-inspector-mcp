@@ -8,6 +8,7 @@ function fixture() {
   const sessions: { detached: boolean }[] = [];
   let fail: ((method: string) => boolean) | undefined;
   let frames = true;
+  let reloads = 0;
   let gate: Promise<void> | undefined;
   const page = {
     context: () => ({ newCDPSession: async () => {
@@ -25,9 +26,9 @@ function fixture() {
     } }),
     waitForFunction: async () => {},
     evaluate: async () => frames ? undefined : new Promise(() => {}),
-    reload: async () => {},
+    reload: async () => { reloads++; },
   } as unknown as Page;
-  return { page, calls, sessions, setFailure: (value?: (method: string) => boolean) => { fail = value; },
+  return { page, calls, sessions, reloads: () => reloads, setFailure: (value?: (method: string) => boolean) => { fail = value; },
     setFrames: (value: boolean) => { frames = value; }, setGate: (value: Promise<void>) => { gate = value; } };
 }
 
@@ -85,4 +86,24 @@ test('animation frames cannot block indefinitely', { timeout: 5_000 }, async () 
   const f = fixture();
   f.setFrames(false);
   await emulateDevice(f.page, {});
+});
+
+test('a reload-only request leaves emulation alone', async () => {
+  const f = fixture();
+  // The server passes its whole tool input, pageUrl included.
+  const request = { reload: true, pageUrl: 'http://localhost:3000' };
+  const untouched = await emulateDevice(f.page, request) as { changed: boolean; after: object };
+  assert.equal(f.sessions.length, 0);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.reloads(), 1);
+  assert.equal(untouched.changed, false);
+  assert.deepEqual(untouched.after, {});
+  await emulateDevice(f.page, { preset: 'iphone-se' });
+  const sent = f.calls.length;
+  const kept = await emulateDevice(f.page, request) as { after: { device: { preset: string } } };
+  assert.equal(f.calls.length, sent);
+  assert.equal(f.reloads(), 2);
+  assert.equal(kept.after.device.preset, 'iphone-se');
+  const next = await emulateDevice(f.page, {}) as { before: { device: { preset: string } } };
+  assert.equal(next.before.device.preset, 'iphone-se');
 });

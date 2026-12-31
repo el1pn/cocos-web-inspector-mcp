@@ -666,7 +666,11 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
       const { uuid: nodeUuid, path: nodePath } = step as Target;
       const nodeText = step.do === 'click' ? step.text : undefined;
       net.target = nodeUuid || nodePath || nodeText ? { do: step.do, uuid: nodeUuid, path: nodePath, text: nodeText } : undefined;
-      if (step.do === 'sleep') { await new Promise(resolve => setTimeout(resolve, Math.min(step.ms, Math.max(deadline - Date.now(), 0)))); return { ok: true }; }
+      if (step.do === 'sleep') {
+        const left = Math.max(deadline - Date.now(), 0);
+        await new Promise(resolve => setTimeout(resolve, Math.min(step.ms, left)));
+        return step.ms <= left ? { ok: true } : { ok: false, reason: `totalTimeoutMs exceeded: slept ${left} of ${step.ms} ms` };
+      }
       if (step.do === 'key') return { ok: true, detail: await (web ? pressKey : nativePressKey)(page, step.key) };
       if (step.do === 'read') {
         // One round trip for a whole game state; a missing node reads as null with a reason instead of failing the flow.
@@ -706,17 +710,24 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         const scale = step.scale ?? 10;
         const before = ((await runBridge(page, { action: 'timeScale', scale: undefined })) as { after: { scale: number } }).after.scale;
         await runBridge(page, { action: 'timeScale', scale: before * scale > 100 ? 100 : before * scale });
+        const wait = Math.ceil(step.gameMs / scale);
+        const left = Math.max(deadline - Date.now(), 0);
         try {
-          await new Promise(resolve => setTimeout(resolve, Math.min(Math.ceil(step.gameMs / scale), Math.max(deadline - Date.now(), 0))));
+          await new Promise(resolve => setTimeout(resolve, Math.min(wait, left)));
         } finally {
           await runBridge(page, { action: 'timeScale', scale: before });
         }
+        if (wait > left) return { ok: false, reason: `totalTimeoutMs exceeded: waited ${left} of ${wait} ms` };
         return { ok: true, detail: { gameMs: step.gameMs, scale: before * scale > 100 ? 100 / before : scale } };
       }
       if (step.do === 'frame_profile') {
-        const profile = await runBridge(page, { action: 'frameProfile', frames: step.frames, timeoutMs: Math.min(step.timeoutMs ?? 10_000, Math.max(deadline - Date.now(), 100)) }) as any;
+        const left = Math.max(deadline - Date.now(), 0);
+        const profile = await runBridge(page, { action: 'frameProfile', frames: step.frames, timeoutMs: Math.min(step.timeoutMs ?? 10_000, Math.max(left, 100)) }) as any;
         const verdict = checkBudget(profile, step.budget);
-        return { ok: verdict.passed, ...(verdict.passed ? {} : { reason: `Over budget: ${verdict.violations.join('; ')}` }), detail: { fps: profile.fps, frameMs: profile.frameMs, drawCalls: profile.drawCalls, spikes: profile.spikes, ...verdict } };
+        // A sample the flow budget cut says nothing about the game, whatever its verdict.
+        const cut = profile.timedOut && Math.min(step.timeoutMs ?? 10_000, 30_000) > left;
+        const reason = cut ? `totalTimeoutMs exceeded: sampled ${profile.sampled} of ${step.frames ?? 120} frames` : verdict.passed ? undefined : `Over budget: ${verdict.violations.join('; ')}`;
+        return { ok: reason === undefined, ...(reason === undefined ? {} : { reason }), detail: { fps: profile.fps, frameMs: profile.frameMs, drawCalls: profile.drawCalls, spikes: profile.spikes, ...verdict } };
       }
       if (step.do === 'wait_network') {
         // Requests seen before the flow started, or already matched by an earlier wait_network, never count: a click's request fires before this step begins.
@@ -902,7 +913,8 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         return result.matched ? { ok: true, detail: result.value } : { ok: false, reason: `Property ${step.key} is ${JSON.stringify(result.value)}${'gone' in result ? ` (${result.gone})` : ''}, ${want}` };
       }
       if (step.do === 'wait') {
-        const stop = Math.min(Date.now() + (step.timeoutMs ?? 5_000), deadline);
+        const own = Date.now() + (step.timeoutMs ?? 5_000);
+        const stop = Math.min(own, deadline);
         let last = 'not checked';
         for (;;) {
           const { done, count } = await sceneDeadline.run(stop, () => checkNode(page, step, step.until));
@@ -914,7 +926,8 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
         }
         // Closing a popup often destroys its node instead of deactivating it, so 'hidden' accepts both.
         // ifPresent on a wait means the node may never show up (an optional popup): move on instead of failing the flow.
-        return step.ifPresent && step.until !== 'gone' ? { ok: true, skipped: true, reason: `Not ${step.until}: ${last}` } : { ok: false, reason: `Timed out waiting until ${step.until}: ${last}` };
+        // Optional only when it had its whole window: a wait cut by totalTimeoutMs proves nothing about the popup.
+        return step.ifPresent && step.until !== 'gone' && own <= deadline ? { ok: true, skipped: true, reason: `Not ${step.until}: ${last}` } : { ok: false, reason: `Timed out waiting until ${step.until}: ${last}` };
       }
       if (step.do === 'assert_screenshot') {
         const { result, diff } = await compareScreenshot(page, { ...step, timeoutMs: Math.max(Math.min(step.timeoutMs ?? 3_000, deadline - Date.now()), 0) });
