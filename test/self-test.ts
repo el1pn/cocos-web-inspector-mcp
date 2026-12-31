@@ -2625,6 +2625,60 @@ test('MCP run_steps assert_no_errors, advance_time, and frame_profile budget', a
   }
 });
 
+test('MCP run_steps fails a wait that totalTimeoutMs cuts short', async () => {
+  let scale = 1;
+  const page: any = {
+    url: () => 'http://localhost:3000',
+    evaluate: async (_fn: unknown, request: any) => {
+      if (!request) return 0;
+      if (request.action === 'timeScale') { if (request.scale !== undefined) scale = request.scale; return { after: { scale } }; }
+      if (request.action === 'findNode') return { matches: [] };
+      if (request.action === 'frameProfile') return { sampled: 5, timedOut: true, fps: 60, frameMs: { avg: 16, p50: 16, p95: 17, max: 18 }, drawCalls: { min: 1, avg: 2, max: 3 }, spikes: 0 };
+      throw new Error(`unexpected ${request.action}`);
+    },
+  };
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const run = async (step: unknown, totalTimeoutMs?: number) => ((await client.callTool({ name: 'cocos_run_steps', arguments: { steps: [step], ...(totalTimeoutMs ? { totalTimeoutMs } : {}) } })) as any).structuredContent;
+    const popup = { do: 'wait', path: '/Popup', until: 'exists', ifPresent: true };
+    const profile = { do: 'frame_profile', budget: { minFps: 30 } };
+    const [sleep, short, repeat, advance, wait, optional, cut, whole, own] = await Promise.all([
+      run({ do: 'sleep', ms: 5_000 }, 1_000),
+      run({ do: 'sleep', ms: 10 }, 1_000),
+      run({ do: 'repeat', times: 1, steps: [{ do: 'sleep', ms: 5_000 }] }, 1_000),
+      run({ do: 'advance_time', gameMs: 60_000, scale: 2 }, 1_000),
+      run(popup, 1_000),
+      run({ ...popup, timeoutMs: 100 }),
+      run(profile, 1_000),
+      run(profile),
+      run({ ...profile, timeoutMs: 100 }),
+    ]);
+    assert.equal(sleep.completed, false);
+    assert.match(sleep.steps[0].reason, /^totalTimeoutMs exceeded: slept \d+ of 5000 ms$/);
+    assert.equal(short.completed, true);
+    assert.equal(repeat.completed, false);
+    assert.match(repeat.steps[0].reason, /repeat 1\/1 step 0 \(sleep\): totalTimeoutMs exceeded/);
+    assert.equal(advance.completed, false);
+    assert.match(advance.steps[0].reason, /^totalTimeoutMs exceeded: /);
+    assert.equal(advance.steps[0].value, undefined);
+    assert.equal(scale, 1, 'time scale restored after a cut advance_time');
+    assert.equal(wait.completed, false);
+    assert.match(wait.steps[0].reason, /^Timed out waiting until /);
+    assert.equal(optional.completed, true);
+    assert.equal(optional.steps[0].skipped, true, 'an optional wait that had its whole window is still skipped');
+    assert.equal(cut.completed, false);
+    assert.equal(cut.steps[0].reason, 'totalTimeoutMs exceeded: sampled 5 of 120 frames');
+    assert.equal(cut.steps[0].value.fps, 60);
+    assert.equal(whole.completed, true);
+    assert.equal(own.completed, true, "a step's own timeout keeps the budget verdict");
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
 test('type step text is never echoed as the step target', async () => {
   const page: any = {
     url: () => 'http://localhost:3000',

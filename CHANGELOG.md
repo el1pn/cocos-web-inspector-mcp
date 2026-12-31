@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Fixed
+
+- `cocos_run_steps` passed a flow whose wait was cut short by `totalTimeoutMs`. A cut `sleep`, `advance_time`, `wait` with `ifPresent`, or `frame_profile` step now fails.
+
 ## 2.10.0
 
 ### Added
