@@ -115,8 +115,10 @@ async function adbBuffer(args: string[], end = Infinity): Promise<Buffer> {
   try {
     return (await run('adb', args, { encoding: 'buffer', timeout: Math.max(1, Math.min(15_000, end - Date.now())), maxBuffer: 16 * 1024 * 1024 })).stdout;
   } catch (error) {
-    const message = error instanceof Error ? error.message.split('\n')[0]! : 'unknown error';
-    throw new InspectorError('CDP_UNAVAILABLE', `adb ${args[0]} failed: ${message.slice(0, 300)}; check adb devices, and set ANDROID_SERIAL when several are attached`);
+    // execFile's message and stderr repeat the command line, which carries the typed text (maybe a password): use neither.
+    const { killed, code } = error as { killed?: boolean; code?: number | string };
+    const reason = killed ? 'timed out' : typeof code === 'number' ? `exit code ${code}` : code ?? 'unknown error';
+    throw new InspectorError('CDP_UNAVAILABLE', `adb ${args[0]} failed: ${reason}; check adb devices, and set ANDROID_SERIAL when several are attached`);
   }
 }
 const adb = async (args: string[], end?: number) => (await adbBuffer(args, end)).toString();
