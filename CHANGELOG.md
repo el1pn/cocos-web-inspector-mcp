@@ -7,6 +7,7 @@ All notable changes are documented here.
 ### Fixed
 
 - `cocos_run_steps` passed a flow whose wait was cut short by `totalTimeoutMs`. A cut `sleep`, `advance_time`, `wait` with `ifPresent`, or `frame_profile` step now fails.
+- `cocos_emulate_device` with only `{"reload": true}` applied default settings, replacing the user agent another CDP client had set on the page, such as `launch --device`. It now only reloads.
 
 ## 2.10.0
 
