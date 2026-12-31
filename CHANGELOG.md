@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Added
+
+- `--auto-connect` attaches to a running Chrome with remote debugging enabled at `chrome://inspect/#remote-debugging`, reading its `DevToolsActivePort` file. `doctor --auto-connect` checks it. It attaches to your real profile with all its tabs and leaves JavaScript dialogs open for you; see the README for what stays filtered.
+
 ## 2.10.1
 
 ### Fixed

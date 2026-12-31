@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import { BrowserConnection, InspectorError, sanitizeUrl, validateLocalUrl } from './browser.js';
+import { BrowserConnection, chromeUserDataDir, InspectorError, readActivePort, sanitizeUrl, validateLocalUrl } from './browser.js';
 import { devicePresetNames, emulateDevice, inspectCocosPage, networkProfileNames, type DevicePreset, type NetworkProfile } from './bridge.js';
 import { chromePath, probe } from './chrome.js';
 import { forwardInspector, NativeConnection } from './native.js';
@@ -145,26 +145,15 @@ async function nativeDoctor(): Promise<void> {
   write(`\nAdd it to Claude Code:\n  claude mcp add cocos-native -- npx -y cocos-web-inspector-mcp --native-endpoint ${endpoint}`);
 }
 
-async function doctor(args: string[]): Promise<void> {
-  const { values, positional } = flags(args, ['--cdp-endpoint'], ['--native']);
-  if (positional.length) throw new Error('Usage: cocos-web-inspector-mcp doctor [--cdp-endpoint <url> | --native]');
-  if (values['--native']) return nativeDoctor();
-  const endpoint = values['--cdp-endpoint'] ?? process.env.COCOS_CDP_ENDPOINT ?? 'http://127.0.0.1:9222';
-  let failed = false;
-  const pass = (message: string) => write(`ok    ${message}`);
-  const fail = (code: string, message: string, fix: string) => {
-    failed = true;
-    write(`FAIL  ${code}: ${message}\n      Fix: ${fix}`);
-  };
-
+// Checks the endpoint policy and what answers on the port; returns the connection worth trying, if any.
+async function httpEndpointCheck(endpoint: string, pass: (message: string) => void, fail: (code: string, message: string, fix: string) => void): Promise<{ connection: BrowserConnection; reachable: boolean } | undefined> {
   let url: URL;
   try {
     url = validateLocalUrl(endpoint);
     pass(`CDP endpoint ${url.origin} is loopback`);
   } catch (error) {
     fail('CDP_UNAVAILABLE', `${error instanceof Error ? error.message : 'Invalid endpoint'}: ${sanitizeUrl(endpoint)}`, 'use an http://127.0.0.1:<port> endpoint');
-    process.exitCode = 1;
-    return;
+    return undefined;
   }
   const port = url.port || (url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80');
   const owner = listener(port);
@@ -173,11 +162,36 @@ async function doctor(args: string[]): Promise<void> {
   if (probed.status === 'down') fail('CDP_UNAVAILABLE', `nothing answers on port ${port} (${probed.message})`, `run: npx cocos-web-inspector-mcp launch <game-url>${Number(port) >= 1_024 ? ` --port ${port}` : ''}`);
   else if (probed.status === 'http') fail('CDP_UNAVAILABLE', `port ${port} answers HTTP ${probed.code}${owner ? ` (${owner})` : ''}`, probed.code === 404 ? 'Chrome built-in remote debugging (chrome://inspect/#remote-debugging) holds this port; turn it off or launch on another --port' : 'stop the process holding this port or use another port');
   else pass(`${probed.browser} answers on port ${port}${owner ? ` (${owner})` : ''}`);
+  return { connection: new BrowserConnection(endpoint), reachable: probed.status === 'ok' || probed.status === 'http' && probed.code === 404 };
+}
 
-  const connection = new BrowserConnection(endpoint);
+async function doctor(args: string[], userDataDir = chromeUserDataDir()): Promise<void> {
+  const { values, positional } = flags(args, ['--cdp-endpoint'], ['--native', '--auto-connect']);
+  if (positional.length) throw new Error('Usage: cocos-web-inspector-mcp doctor [--cdp-endpoint <url> | --auto-connect | --native]');
+  const auto = !!values['--auto-connect'];
+  if (auto && (values['--cdp-endpoint'] || values['--native'])) throw new Error('--auto-connect cannot be combined with --cdp-endpoint or --native');
+  if (values['--native']) return nativeDoctor();
+  let failed = false;
+  const pass = (message: string) => write(`ok    ${message}`);
+  const fail = (code: string, message: string, fix: string) => {
+    failed = true;
+    write(`FAIL  ${code}: ${message}\n      Fix: ${fix}`);
+  };
+
+  // An auto-connect has no HTTP endpoint to probe: only a real connection tells whether it works.
+  const target = auto ? { connection: new BrowserConnection({ userDataDir }), reachable: true }
+    : await httpEndpointCheck(values['--cdp-endpoint'] ?? process.env.COCOS_CDP_ENDPOINT ?? 'http://127.0.0.1:9222', pass, fail);
+  if (!target) {
+    process.exitCode = 1;
+    return;
+  }
+  const { connection } = target;
   try {
-    if (probed.status === 'ok' || probed.status === 'http' && probed.code === 404) {
+    if (target.reachable) {
+      const port = auto ? (await readActivePort(userDataDir)).port : undefined;
+      if (auto) write('note  Chrome may ask to Allow remote debugging; waiting up to 30s');
       const pages = await connection.pages();
+      if (auto) pass(`connected to Chrome at 127.0.0.1:${port}`);
       if (!pages.length) fail('NO_LOCAL_PAGE', 'no localhost page is open', 'open the game at http://localhost:<port>/ in that Chrome');
       else pass(`${pages.length} localhost page${pages.length === 1 ? '' : 's'} open`);
       for (const page of pages.slice(0, 10)) {
@@ -190,11 +204,11 @@ async function doctor(args: string[]): Promise<void> {
       if (pages.length > 1) write(`note  ${pages.length} pages: MCP tools need pageUrl (see cocos_list_pages)`);
     }
   } catch (error) {
-    fail(error instanceof InspectorError ? error.code : 'CDP_UNAVAILABLE', error instanceof Error ? error.message : 'connection failed', 'restart Chrome with --remote-debugging-port, or use the launch command');
+    fail(error instanceof InspectorError ? error.code : 'CDP_UNAVAILABLE', error instanceof Error ? error.message : 'connection failed', auto ? 'enable remote debugging at chrome://inspect/#remote-debugging, accept the Allow prompt, and retry' : 'restart Chrome with --remote-debugging-port, or use the launch command');
   } finally {
     await connection.close().catch(() => {});
   }
   if (failed) process.exitCode = 1;
 }
 
-export const commands: Record<string, (args: string[]) => Promise<void>> = { launch, doctor };
+export const commands: Record<string, (args: string[], userDataDir?: string) => Promise<void>> = { launch, doctor };

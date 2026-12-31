@@ -35,7 +35,7 @@ Check a setup step by step, with a fix for each failure:
 npx --yes cocos-web-inspector-mcp doctor --cdp-endpoint http://127.0.0.1:9222
 ```
 
-`doctor` checks the endpoint policy, what answers on the port, eligible localhost pages, Cocos 2.x/3.x detection, and the active scene. It exits with status 1 when a check fails.
+`doctor` checks the endpoint policy, what answers on the port, eligible localhost pages, Cocos 2.x/3.x detection, and the active scene. It exits with status 1 when a check fails. `doctor --auto-connect` replaces the endpoint and port checks with a real connection to your running Chrome (see [Attach to your running Chrome](#attach-to-your-running-chrome)).
 
 Or start Chrome manually on Windows with a disposable profile:
 
@@ -100,11 +100,30 @@ Endpoint precedence is:
 2. `COCOS_CDP_ENDPOINT`
 3. `http://127.0.0.1:9222`
 
-`--native-endpoint` attaches to a native debug build instead (see Native builds).
+`--native-endpoint` attaches to a native debug build instead (see Native builds). `--auto-connect` replaces the endpoint (see below); it wins over `COCOS_CDP_ENDPOINT`.
 
-`--cdp-endpoint`, `--native-endpoint`, `--log-file`, `--baseline-dir`, and the `--allow-*` flags are the server options; `launch` and `doctor` are separate commands. `--cdp-endpoint` identifies the browser CDP endpoint, not a game page URL.
+`--cdp-endpoint`, `--auto-connect`, `--native-endpoint`, `--log-file`, `--baseline-dir`, and the `--allow-*` flags are the server options; `launch` and `doctor` are separate commands. `--cdp-endpoint` identifies the browser CDP endpoint, not a game page URL.
 
 The server uses stdio for MCP. Standard output is reserved for protocol traffic; startup diagnostics are written to standard error.
+
+### Attach to your running Chrome
+
+`--auto-connect` attaches to the Chrome you already use, without restarting it with `--remote-debugging-port`. Open `chrome://inspect/#remote-debugging`, enable remote debugging, then:
+
+```powershell
+npx --yes cocos-web-inspector-mcp doctor --auto-connect
+npx --yes cocos-web-inspector-mcp --auto-connect
+```
+
+The server reads the port and browser ID from the `DevToolsActivePort` file on every new connection, so it follows a Chrome restart. Only Chrome stable's default user data directory is read: `~/Library/Application Support/Google/Chrome` (macOS), `%LOCALAPPDATA%\Google\Chrome\User Data` (Windows), or `google-chrome` under `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, or `~/.config` (Linux). Other channels, Chromium, and custom directories are not supported. Chrome may show an Allow prompt; the server waits 30 seconds for it. `--auto-connect` cannot be combined with `--cdp-endpoint`, `--native-endpoint`, or `--allow-launch`.
+
+**This connects to your real browser, with every open tab and logged-in session.** The server attaches to all tabs, not only the game. The server never answers JavaScript dialogs (`alert`, `confirm`, `prompt`, `beforeunload`): they stay open for you. A tool call that reads a tab with an open dialog, page listing included, waits until you answer it and may time out. A dialog that is already open when the server attaches can make the connection time out: answer it and retry. What the tools can reach is filtered as follows:
+
+- `cocos_*` tools, including console, network, storage, and method calls, list and select only pages whose current URL is loopback HTTP(S). Loopback means any local app on any port, not only your game. A loopback page's requests to remote servers are visible to the network tools. A recording (`--allow-recording`) keeps capturing its tab if that tab then navigates to a remote site.
+- `--allow-web-pages` removes that filter for `browser_list_pages` and `browser_page_snapshot`: they read the titles, URLs, and rendered text of **any** HTTP(S) tab, including logged-in sites.
+- `--allow-browser-data` attaches request and WebSocket listeners to every tab, remote ones included. A request is kept only when the tab or the request URL is loopback, a socket only when the tab is loopback, and the tools read them only from loopback pages.
+
+Use it only with agents you trust with that access; otherwise use `launch` with a disposable profile.
 
 ## MCP configuration
 

@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inspect } from 'node:util';
 import test from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { crc32, gzipSync, inflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection, InspectorError } from '../src/browser.js';
+import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection, InspectorError, chromeUserDataDir, readActivePort } from '../src/browser.js';
+import { commands } from '../src/cli.js';
 import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, sceneDeadline, typeText } from '../src/bridge.js';
 import { documentRequestId, networkRequest, networkRequests, recordedSockets, recordRequests, redactBody, redactFrame, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
 import { BudgetExpired, cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, nativeSocketFrames, parseCocosLogcat } from '../src/native.js';
@@ -22,9 +28,11 @@ function fakeBrowser(pageUrl = 'http://localhost:3000') {
   let connected = true;
   let onDisconnected: (() => void) | undefined;
   const page = { url: () => pageUrl };
+  const contextEvents: string[] = [];
+  const context = { pages: () => [page], on: (event: string) => { contextEvents.push(event); } };
   const browser: any = {
     isConnected: () => connected,
-    contexts: () => [{ pages: () => [page] }],
+    contexts: () => [context],
     on: (event: string, listener: () => void) => {
       if (event === 'disconnected') onDisconnected = listener;
     },
@@ -36,6 +44,7 @@ function fakeBrowser(pageUrl = 'http://localhost:3000') {
   return {
     browser,
     page,
+    contextEvents,
     disconnect: () => {
       connected = false;
       onDisconnected?.();
@@ -3965,4 +3974,189 @@ test('tool descriptions point to the reload only where cocos_emulate_device exis
   for (const options of [{ allowBrowserData: true }, { allowRuntimeMutation: true, allowBrowserData: true, native: true }]) {
     for (const [name, description] of Object.entries(await descriptions(options))) assert.doesNotMatch(description, /cocos_emulate_device \{/, name);
   }
+});
+
+const BROWSER_ID = '0f8b6c1e-5d2a-4c47-9a53-secretbrowser';
+
+function userDataDir(content?: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'cwi-auto-'));
+  if (content !== undefined) writeFileSync(join(dir, 'DevToolsActivePort'), content);
+  return dir;
+}
+
+async function closedPort(): Promise<number> {
+  const server = createHttpServer();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+test('chrome user data dir follows the platform and the config home overrides', () => {
+  assert.equal(chromeUserDataDir('darwin', { XDG_CONFIG_HOME: '/x' }, '/home/u'), join('/home/u', 'Library', 'Application Support', 'Google', 'Chrome'));
+  assert.equal(chromeUserDataDir('win32', { LOCALAPPDATA: 'C:\\Local' }, 'C:\\u'), join('C:\\Local', 'Google', 'Chrome', 'User Data'));
+  assert.equal(chromeUserDataDir('win32', {}, 'C:\\u'), join('C:\\u', 'AppData', 'Local', 'Google', 'Chrome', 'User Data'));
+  assert.equal(chromeUserDataDir('linux', { CHROME_CONFIG_HOME: '/c', XDG_CONFIG_HOME: '/x' }, '/home/u'), join('/c', 'google-chrome'));
+  assert.equal(chromeUserDataDir('linux', { CHROME_CONFIG_HOME: '', XDG_CONFIG_HOME: '/x' }, '/home/u'), join('/x', 'google-chrome'));
+  assert.equal(chromeUserDataDir('linux', {}, '/home/u'), join('/home/u', '.config', 'google-chrome'));
+});
+
+test('DevToolsActivePort parsing accepts CRLF and rejects everything else without echoing the id', async t => {
+  const path = `/devtools/browser/${BROWSER_ID}`;
+  const dirs: string[] = [];
+  t.after(() => dirs.forEach(dir => rmSync(dir, { recursive: true, force: true })));
+  const dirWith = (content?: string) => { const dir = userDataDir(content); dirs.push(dir); return dir; };
+  for (const content of [`9222\n${path}`, `9222\n${path}\n`, `9222\r\n${path}\r\n`]) assert.deepEqual(await readActivePort(dirWith(content)), { port: 9222, path });
+  assert.equal((await readActivePort(dirWith(`65535\n${path}`))).port, 65_535);
+
+  const isDirectory = dirWith();
+  mkdirSync(join(isDirectory, 'DevToolsActivePort'));
+  const bad = ['', '\n', '9222', '9222\n', `\n${path}`, path, `${path}\n9222`, ...['0', '65536', '-1', '+9222', '9222.5', '1e3', '0x50', ' 9222', '9222abc', 'NaN'].map(port => `${port}\n${path}`),
+    ...['/devtools/browser/', '/devtools/browser', `/devtools/page/${BROWSER_ID}`, `${path}/..`, '/devtools/browser/..', `${path}?token=1`, `${path}#x`, `${path} x`, `@example.com${path}`, `//example.com${path}`, `ws://example.com${path}`, `\n${path}`, `\\devtools\\browser\\${BROWSER_ID}`].map(line => `9222\n${line}`)];
+  for (const dir of [...bad.map(dirWith), dirWith(), isDirectory, join(dirWith(), 'missing')]) {
+    await assert.rejects(readActivePort(dir), (error: InspectorError) => {
+      assert.equal(error.code, 'CDP_UNAVAILABLE');
+      assert.match(error.message, /chrome:\/\/inspect\/#remote-debugging/);
+      assert.ok(!inspect(error).includes(BROWSER_ID), error.message);
+      return true;
+    });
+  }
+});
+
+test('auto-connect rereads DevToolsActivePort on every connection and waits 30s for the Allow prompt', async t => {
+  const dir = userDataDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls: Array<[string, { timeout: number; noDefaults?: boolean }]> = [];
+  const browsers: Array<ReturnType<typeof fakeBrowser>> = [];
+  const connection = new BrowserConnection({ userDataDir: dir }, undefined, async (endpoint, options) => {
+    calls.push([endpoint, options]);
+    const next = fakeBrowser();
+    browsers.push(next);
+    return next.browser;
+  });
+  await assert.rejects(() => connection.page(), /Cannot read DevToolsActivePort: ENOENT/);
+  assert.equal(calls.length, 0);
+  writeFileSync(join(dir, 'DevToolsActivePort'), '5001\n/devtools/browser/first\n');
+  await Promise.all([connection.page(), connection.page()]);
+  writeFileSync(join(dir, 'DevToolsActivePort'), '5002\n/devtools/browser/second\n');
+  await connection.page();
+  browsers[0]!.disconnect();
+  await connection.page();
+  assert.deepEqual(calls, [
+    ['ws://127.0.0.1:5001/devtools/browser/first', { timeout: 30_000, noDefaults: true }],
+    ['ws://127.0.0.1:5002/devtools/browser/second', { timeout: 30_000, noDefaults: true }],
+  ]);
+  await connection.close();
+});
+
+test('auto-connect leaves dialogs to the user on every connection, an endpoint connection does not', async t => {
+  const dir = userDataDir('5004\n/devtools/browser/dialogs\n');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [target, expected] of [[{ userDataDir: dir }, ['dialog']], ['http://127.0.0.1:9222', []]] as const) {
+    const browsers: Array<ReturnType<typeof fakeBrowser>> = [];
+    const connection = new BrowserConnection(target, undefined, async () => {
+      browsers.push(fakeBrowser());
+      return browsers.at(-1)!.browser;
+    });
+    await connection.page();
+    await connection.page();
+    browsers[0]!.disconnect();
+    await connection.page();
+    assert.deepEqual(browsers.map(entry => entry.contextEvents), [expected, expected]);
+    await connection.close();
+  }
+});
+
+test('auto-connect errors hint at the cause and never carry the browser id', async t => {
+  const dir = userDataDir(`5003\n/devtools/browser/${BROWSER_ID}\n`);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const url = `ws://127.0.0.1:5003/devtools/browser/${BROWSER_ID}`;
+  const cases: Array<[unknown, RegExp]> = [
+    [new Error(`browserType.connectOverCDP: WebSocket error: connect ECONNREFUSED 127.0.0.1:5003\nCall log:\n  - <ws connecting> ${url}\n`), /stale/],
+    [new Error(`browserType.connectOverCDP: Timeout 30000ms exceeded.\nCall log:\n  - <ws connecting> ${url}\n`), /Allow/],
+    [new Error(`browserType.connectOverCDP: WebSocket error: ${url} 403 Forbidden id=${BROWSER_ID}\n${url}`), /Allow/],
+    [`failed at ${url}`, /unknown error/],
+  ];
+  for (const [thrown, hint] of cases) {
+    const connection = new BrowserConnection({ userDataDir: dir }, undefined, async () => { throw thrown; });
+    await assert.rejects(() => connection.page(), (error: InspectorError) => {
+      assert.equal(error.code, 'CDP_UNAVAILABLE');
+      assert.match(error.message, /at 127\.0\.0\.1:5003: /);
+      assert.match(error.message, hint);
+      assert.doesNotMatch(error.message, /launch|--cdp-endpoint/);
+      assert.ok(!inspect(error).includes(BROWSER_ID), error.message);
+      return true;
+    });
+    await connection.close();
+  }
+});
+
+test('auto-connect scrubs the id from real Playwright errors, in tool results and in doctor output', async t => {
+  // Refuses the WebSocket upgrade and echoes the requested path, the worst case for scrubbing.
+  const server = createHttpServer();
+  server.on('upgrade', (request, socket) => socket.end(`HTTP/1.1 403 Forbidden\r\nContent-Length: ${request.url!.length}\r\nConnection: close\r\n\r\n${request.url}`));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const dirs = [(server.address() as { port: number }).port, await closedPort()].map(port => userDataDir(`${port}\n/devtools/browser/${BROWSER_ID}\n`));
+  dirs.push(userDataDir());
+  const exitCode = process.exitCode;
+  t.after(() => { server.close(); dirs.forEach(dir => rmSync(dir, { recursive: true, force: true })); });
+  for (const dir of dirs) {
+    const connection = new BrowserConnection({ userDataDir: dir });
+    const mcp = createServer(connection, { allowBrowserData: true });
+    const client = new Client({ name: 'test', version: '1' });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcp.connect(serverSide), client.connect(clientSide)]);
+    const result = JSON.stringify(await client.callTool({ name: 'cocos_list_pages', arguments: {} }));
+    assert.match(result, /CDP_UNAVAILABLE/);
+    assert.ok(!result.includes(BROWSER_ID), result);
+    await client.close();
+    await mcp.close();
+    await connection.close();
+
+    let output = '';
+    const stdout = t.mock.method(process.stdout, 'write', (chunk: string) => { output += chunk; return true; });
+    try {
+      await commands.doctor!(['--auto-connect'], dir);
+    } finally {
+      stdout.mock.restore();
+      process.exitCode = exitCode;
+    }
+    assert.match(output, /FAIL  CDP_UNAVAILABLE[\s\S]*chrome:\/\/inspect/);
+    assert.ok(!output.includes(BROWSER_ID), output);
+  }
+});
+
+const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
+// A temporary home on every platform, so a spawned process can never reach the real Chrome profile.
+const isolatedEnv = (home: string) => ({ ...process.env as Record<string, string>, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, CHROME_CONFIG_HOME: home });
+
+test('--auto-connect refuses the flags that name another target', t => {
+  const home = userDataDir();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const run = (...args: string[]) => spawnSync(process.execPath, [entry, ...args], { env: isolatedEnv(home), input: '', encoding: 'utf8', timeout: 10_000 });
+  const conflicts: Array<[string[], RegExp]> = [
+    [['--auto-connect', '--cdp-endpoint', 'http://127.0.0.1:9222'], /cannot be combined with --cdp-endpoint/],
+    [['--cdp-endpoint', 'http://127.0.0.1:9222', '--auto-connect'], /cannot be combined with --cdp-endpoint/],
+    [['--auto-connect', '--native-endpoint', 'http://127.0.0.1:6086'], /cannot be combined with --native-endpoint/],
+    [['--auto-connect', '--allow-launch'], /cannot be combined with --allow-launch/],
+    [['--auto-connect=true'], /Unknown argument/],
+    [['doctor', '--auto-connect', '--cdp-endpoint', 'http://127.0.0.1:9222'], /cannot be combined/],
+    [['doctor', '--auto-connect', '--native'], /cannot be combined/],
+    [['launch', 'http://localhost:7456/', '--auto-connect'], /Unknown argument: --auto-connect/],
+  ];
+  for (const [args, message] of conflicts) {
+    const result = run(...args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(result.stderr, message, args.join(' '));
+  }
+});
+
+test('--auto-connect wins over COCOS_CDP_ENDPOINT', async t => {
+  const home = userDataDir();
+  const client = new Client({ name: 'test', version: '1' });
+  t.after(async () => { await client.close(); rmSync(home, { recursive: true, force: true }); });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, '--auto-connect'], env: { ...isolatedEnv(home), COCOS_CDP_ENDPOINT: 'http://127.0.0.1:9' } }));
+  const result = JSON.stringify(await client.callTool({ name: 'cocos_list_pages', arguments: {} }));
+  assert.match(result, /Cannot read DevToolsActivePort/);
+  assert.ok(result.includes(JSON.stringify(home).slice(1, -1)), result);
 });

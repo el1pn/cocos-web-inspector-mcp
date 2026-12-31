@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 
 const LOOPBACK_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
@@ -76,6 +79,31 @@ export function sanitizeUrl(raw: string): string {
   }
 }
 
+/** A Chrome that enabled remote debugging at chrome://inspect, found through the DevToolsActivePort file in its user data dir. */
+export interface AutoConnect { userDataDir: string }
+
+const BROWSER_PATH = '/devtools/browser/';
+const ENABLE_HINT = 'in a running Chrome, open chrome://inspect/#remote-debugging and enable remote debugging';
+
+// ponytail: Chrome stable's default directory only; add a channel or profile option if another one is needed.
+export function chromeUserDataDir(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'Google', 'Chrome');
+  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Google', 'Chrome', 'User Data');
+  return join(env.CHROME_CONFIG_HOME || env.XDG_CONFIG_HOME || join(home, '.config'), 'google-chrome');
+}
+
+// The second line holds the browser id, which grants control of the browser: never put the file content in a message.
+export async function readActivePort(userDataDir: string): Promise<{ port: number; path: string }> {
+  const file = join(userDataDir, 'DevToolsActivePort');
+  const fail = (reason: string) => new InspectorError('CDP_UNAVAILABLE', `${reason} (${file}); ${ENABLE_HINT}`);
+  const text = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => { throw fail(`Cannot read DevToolsActivePort: ${error.code ?? 'unknown error'}`); });
+  const [portLine = '', path = ''] = text.split(/\r?\n/);
+  const port = Number(portLine);
+  if (!/^\d+$/.test(portLine) || port < 1 || port > 65_535) throw fail('DevToolsActivePort line 1 is not a port from 1 to 65535');
+  if (!path.startsWith(BROWSER_PATH) || !/^[\w-]+$/.test(path.slice(BROWSER_PATH.length))) throw fail(`DevToolsActivePort line 2 is missing or not a ${BROWSER_PATH}<id> path`);
+  return { port, path };
+}
+
 export class BrowserConnection {
   #browser: Browser | undefined;
   #connecting: Promise<Browser> | undefined;
@@ -84,12 +112,13 @@ export class BrowserConnection {
   onPage?: (page: Page) => void;
 
   constructor(
-    private endpoint: string,
-    private readonly timeout = 10_000,
+    private endpoint: string | AutoConnect,
+    // Auto-connect waits longer because a human has to click Allow in Chrome.
+    private readonly timeout = typeof endpoint === 'string' ? 10_000 : 30_000,
     private readonly connectOverCDP: (endpoint: string, options: { timeout: number; noDefaults?: boolean }) => Promise<Browser> =
       (target, options) => chromium.connectOverCDP(target, options),
   ) {
-    validateLocalUrl(endpoint);
+    if (typeof endpoint === 'string') validateLocalUrl(endpoint);
   }
 
   async pages(): Promise<Page[]> {
@@ -190,38 +219,58 @@ export class BrowserConnection {
 
     // noDefaults skips Browser.setDownloadBehavior and media overrides, which embedded CDP hosts reject and which would alter a shared browser.
     const options = { timeout: this.timeout, noDefaults: true };
-    const connecting = this.connectOverCDP(this.endpoint, options).catch(error => {
+    const { endpoint } = this;
+    const attempt = typeof endpoint !== 'string' ? this.#autoConnect(endpoint.userDataDir, options) : this.connectOverCDP(endpoint, options).catch(error => {
       // A second Chromium on a taken IPv4 port may bind only [::1].
-      const url = new URL(this.endpoint);
+      const url = new URL(endpoint);
       if (!['127.0.0.1', 'localhost'].includes(url.hostname) || !/\b404\b|ECONNREFUSED/.test(String(error?.message))) throw error;
       url.hostname = '[::1]';
       return this.connectOverCDP(url.toString().replace(/\/$/, ''), options).catch(() => { throw error; });
-    }).then(async browser => {
+    });
+    const connecting = attempt.then(async browser => {
       if (this.#closed) {
         await browser.close();
         throw new Error('Browser connection is closed');
       }
       this.#browser = browser;
+      // Playwright dismisses dialogs, and accepts beforeunload, in any tab when nothing listens. Auto-connect shares the
+      // user's own Chrome, where that can lose unsaved work: an empty listener leaves every dialog for the human.
+      if (typeof endpoint !== 'string') browser.contexts().forEach(context => context.on('dialog', () => {}));
       if (this.onPage) browser.contexts().forEach(context => this.#watch(context));
       browser.on('disconnected', () => {
         if (this.#browser === browser) this.#browser = undefined;
       });
       return browser;
     }).catch(error => {
-      if (error instanceof InspectorError || error instanceof Error && error.message === 'connect failed') throw error;
+      if (typeof endpoint !== 'string' || error instanceof InspectorError || error instanceof Error && error.message === 'connect failed') throw error;
       const message = error instanceof Error ? error.message : 'unknown error';
       const hint = /\b404\b/.test(message)
         ? '; port is likely held by Chrome built-in remote debugging (chrome://inspect/#remote-debugging), which has no /json/version: turn it off or use another port, check with lsof -nP -iTCP:<port> -sTCP:LISTEN'
         : '';
       const launch = /ECONNREFUSED/.test(message) ? '; no Chromium is listening there: run `npx --yes cocos-web-inspector-mcp launch <game-url>` (or call cocos_open_page when it is available), start one with --remote-debugging-port=<port> --user-data-dir=<dir>, or point the server at the right port with --cdp-endpoint / COCOS_CDP_ENDPOINT' : '';
       const nonStandard = /Browser context management is not supported|Browser\.setDownloadBehavior/.test(message) ? '; the endpoint is not a standard Chromium remote-debugging browser (an embedded or custom CDP host): start a dedicated Chromium with --remote-debugging-port=<port> --user-data-dir=<dir> or run `npx --yes cocos-web-inspector-mcp launch <game-url>`, then pass --cdp-endpoint' : '';
-      throw new InspectorError('CDP_UNAVAILABLE', `Unable to connect to Chromium CDP at ${sanitizeUrl(this.endpoint)}: ${message}${hint}${launch}${nonStandard}`);
+      throw new InspectorError('CDP_UNAVAILABLE', `Unable to connect to Chromium CDP at ${sanitizeUrl(endpoint)}: ${message}${hint}${launch}${nonStandard}`);
     });
     this.#connecting = connecting;
     try {
       return await connecting;
     } finally {
       if (this.#connecting === connecting) this.#connecting = undefined;
+    }
+  }
+
+  // Reads the file on every connection: Chrome writes a new port and id on each start.
+  async #autoConnect(userDataDir: string, options: { timeout: number; noDefaults?: boolean }): Promise<Browser> {
+    const { port, path } = await readActivePort(userDataDir);
+    try {
+      return await this.connectOverCDP(`ws://127.0.0.1:${port}${path}`, options);
+    } catch (error) {
+      // Playwright puts the WebSocket URL, browser id included, in the message and its call log.
+      const message = (error instanceof Error ? error.message : 'unknown error').split('\nCall log:')[0]!.replaceAll(path.slice(BROWSER_PATH.length), '<id>');
+      const hint = /ECONNREFUSED/.test(message) ? `; DevToolsActivePort is stale (Chrome is closed or remote debugging is off): ${ENABLE_HINT}`
+        : /Timeout \d+ms exceeded/.test(message) ? '; Chrome may be waiting for you to click Allow in its remote debugging prompt, or a tab may have an open JavaScript dialog: answer it and retry'
+          : `; if Chrome asks to allow remote debugging, click Allow and retry, otherwise ${ENABLE_HINT}`;
+      throw new InspectorError('CDP_UNAVAILABLE', `Unable to connect to Chrome at 127.0.0.1:${port}: ${message}${hint}`);
     }
   }
 }
