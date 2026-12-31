@@ -69,9 +69,9 @@ const compareFields = { threshold: z.number().min(0).max(1).optional(), maxDiffR
 const atMostOneTarget = (value: { uuid?: string | undefined; path?: string | undefined }) => !(value.uuid && value.path);
 type ShotInput = Target & { name: string; masks?: Mask[] | undefined };
 
-async function resolveUuid(page: Page, input: Target): Promise<string> {
+async function resolveUuid(page: Page, input: Target, timeoutMs?: number): Promise<string> {
   if (input.uuid) return input.uuid;
-  const found = await runBridge(page, { action: 'findNode', path: input.path, limit: 10 }) as { matches?: Array<{ uuid: string }>; truncated?: boolean };
+  const found = await runBridge(page, { action: 'findNode', path: input.path, limit: 10 }, timeoutMs) as { matches?: Array<{ uuid: string }>; truncated?: boolean };
   const matches = found.matches ?? [];
   if (matches.length === 0) throw new Error(found.truncated ? 'Node not found within traversal limit' : 'Node not found');
   if (matches.length > 1) throw new InspectorError('AMBIGUOUS_NODE', `Path matches ${found.truncated ? 'more than 10' : matches.length} nodes; pass one uuid: ${matches.map(match => match.uuid).join(', ')}`);
@@ -272,6 +272,37 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
     }
   };
 
+  // ponytail: 10 bounds are fixed-size numbers and errors are cut to 1,000 characters, far under the response ceiling; add a fitsResponse check if the item limit or the fields grow.
+  const boundsOfMany = async (pageUrl: string | undefined, targets: Target[]) => {
+    try {
+      const end = Date.now() + 45_000;
+      const page = await browser.page(pageUrl);
+      const left = () => {
+        const ms = end - Date.now();
+        if (ms <= 0) throw new InspectorError('EVALUATE_TIMEOUT', 'Reading the targets took more than 45000 ms; pass fewer of them');
+        return ms;
+      };
+      const results: Array<Record<string, unknown>> = [];
+      let failed = 0;
+      // Sequential: the native inspector allows one session.
+      for (const [i, item] of targets.entries()) {
+        try {
+          const uuid = await resolveUuid(page, item, left());
+          results.push({ i, ...await runBridge(page, { action: 'getNodeBounds', uuid }, left()) as object });
+        } catch (error) {
+          const { code, message } = failure(error).structuredContent as { code: string; message: string };
+          // Only a bad target is that item's own problem: after anything else the remaining reads would fail too.
+          if (code !== 'NODE_NOT_FOUND' && code !== 'AMBIGUOUS_NODE') throw error;
+          results.push({ i, error: { code, message: message.slice(0, 1_000) } });
+          failed++;
+        }
+      }
+      return response({ results, failed });
+    } catch (error) {
+      return failure(error);
+    }
+  };
+
   // The visible rectangle of each mask now: the nodes may move between captures.
   const maskRects = async (page: Page, list: Mask[] = []) => {
     const rects: Clip[] = [];
@@ -403,10 +434,12 @@ export function createServer(browser: BrowserConnection | NativeConnection, opti
   }, input => observeChanges(input));
 
   server.registerTool('cocos_get_node_bounds', {
-    description: 'Return bounded canvas and viewport bounds for one Cocos UI node UUID.',
-    inputSchema: obj({ pageUrl, ...target }).refine(oneTarget, oneTargetMessage),
+    description: 'Return bounded canvas and viewport bounds for one Cocos UI node UUID. To read several nodes, pass targets (1 to 10 of {uuid} or {path}) instead of calling once per node; each result carries its index i, and a missing or ambiguous node is an error entry counted in failed.',
+    inputSchema: obj({ pageUrl, ...target, targets: z.array(obj({ ...target }).refine(oneTarget, oneTargetMessage)).min(1).max(10).optional() })
+      .refine(value => value.targets !== undefined || oneTarget(value), oneTargetMessage)
+      .refine(value => value.targets === undefined || (value.uuid === undefined && value.path === undefined), 'Provide targets, or uuid or path, not both'),
     annotations: readOnly,
-  }, input => executeNode(input, uuid => ({ action: 'getNodeBounds', uuid })));
+  }, input => input.targets ? boundsOfMany(input.pageUrl, input.targets) : executeNode(input, uuid => ({ action: 'getNodeBounds', uuid })));
 
   server.registerTool('cocos_capture_node', {
     description: 'Capture a bounded viewport-clipped PNG for one visible Cocos UI node UUID. The image comes back as an image content block, with its metadata as JSON text. Pass maxBytes to cap the base64 image size when the client rejects large results.',

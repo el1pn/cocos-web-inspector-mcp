@@ -365,6 +365,11 @@ for (const version of creatorVersions) test(`live Chromium exercises Cocos ${ver
     assert.equal(bounds.available, true);
     assert.ok(bounds.visible);
     assert.ok(bounds.viewport.width > 0 && bounds.viewport.height > 0);
+    const titleBounds = await call(client, 'cocos_get_node_bounds', { pageUrl, path: '/InspectorTest/Canvas/Panel/TitleLabel' });
+    assert.deepEqual(await call(client, 'cocos_get_node_bounds', { pageUrl, targets: [{ uuid: panelUuid }, { path: '/InspectorTest/Canvas/Missing' }, { path: '/InspectorTest/Canvas/Panel/TitleLabel' }] }), {
+      results: [{ i: 0, ...bounds }, { i: 1, error: { code: 'NODE_NOT_FOUND', message: 'Node not found' } }, { i: 2, ...titleBounds }],
+      failed: 1,
+    });
     const capture = await captureCall(client, { pageUrl, uuid: panelUuid });
     assert.equal(capture.captured, true);
     assert.equal(capture.mimeType, 'image/png');
