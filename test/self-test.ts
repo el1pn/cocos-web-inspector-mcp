@@ -10,7 +10,7 @@ import { crc32, gzipSync, inflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { sanitizeUrl, validateLocalUrl, validateWebPageUrl, BrowserConnection } from '../src/browser.js';
-import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, typeText } from '../src/bridge.js';
+import { captureNode, clickNode, dragNode, fitsImage, fitsResponse, inspectCocos, pressKey, runBridge, sceneDeadline, typeText } from '../src/bridge.js';
 import { documentRequestId, networkRequest, networkRequests, recordedSockets, recordRequests, redactBody, redactFrame, redactHeaders, redactText, redactUrl } from '../src/browser-data.js';
 import { BudgetExpired, cropPng, inspectorPort, NativeConnection, nativeNetworkRequest, nativeNetworkRequests, nativeSocketFrames, parseCocosLogcat } from '../src/native.js';
 import { createServer } from '../src/server.js';
@@ -2112,7 +2112,7 @@ test('MCP cocos_run_steps runs a flow, skips optional nodes, and stops at the fi
     assert.equal(log.length, 2, 'no step runs after a failure');
     const timedOut = (await run({ steps: [{ do: 'wait', path: '/Canvas/Missing', until: 'exists', timeoutMs: 100, intervalMs: 50 }] })).structuredContent;
     assert.match(timedOut.steps[0].reason, /Timed out waiting until exists/);
-    for (const arguments_ of [{ steps: [] }, { steps: Array.from({ length: 21 }, () => ({ do: 'sleep', ms: 1 })) }, { steps: [{ do: 'click' }] }, { steps: [{ do: 'click', uuid: 'a', path: '/b' }] }, { steps: [{ do: 'sleep', ms: 5_000 }] }, { steps: [{ do: 'eval', code: '1' }] }, { steps: [{ do: 'sleep', ms: 1, extra: 1 }] }, { steps: [{ do: 'key', key: 'F13' }] }]) {
+    for (const arguments_ of [{ steps: [] }, { steps: Array.from({ length: 21 }, () => ({ do: 'sleep', ms: 1 })) }, { steps: [{ do: 'click' }] }, { steps: [{ do: 'click', uuid: 'a', path: '/b' }] }, { steps: [{ do: 'sleep', ms: 30_001 }] }, { steps: [{ do: 'eval', code: '1' }] }, { steps: [{ do: 'sleep', ms: 1, extra: 1 }] }, { steps: [{ do: 'key', key: 'F13' }] }]) {
       assert.equal((await run(arguments_)).isError, true, JSON.stringify(arguments_));
     }
     const tool = (await client.listTools()).tools.find(candidate => candidate.name === 'cocos_run_steps');
@@ -2786,7 +2786,7 @@ test('native run_steps evidence captures the screen over adb and skips a silent 
   try {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     const typed = await flow({ do: 'type', path: '/Scene/Name', text: 'hunter2-secret' });
-    assert.match(flowResult(typed).steps[0].reason, /input text \[redacted\]$/);
+    assert.match(flowResult(typed).steps[0].reason, /adb shell failed: exit code 1; check adb devices/);
     assert.equal(JSON.stringify(typed).includes('hunter2'), false);
     assert.deepEqual([flowResult(typed).evidence.screenshot.width, flowResult(typed).evidence.screenshot.height], [64, 32]);
 
@@ -3350,7 +3350,7 @@ test('MCP wait_frame takes each new frame once, oldest first, and filters it', a
   const { page, open } = socketPage();
   await frameFlows(page, { allowBrowserData: true }, async ({ call, run }) => {
     const none = await run(frameStep({ timeoutMs: 100 }));
-    assert.equal(none.steps[0].reason, 'No WebSocket frame arrived within the timeout; no WebSocket was captured: sockets opened before the server attached are not seen, so reload after connecting');
+    assert.equal(none.steps[0].reason, 'No WebSocket frame arrived within the timeout; no WebSocket was captured: sockets opened before the server attached are not seen, so reload after connecting (cocos_emulate_device {"reload": true})');
     assert.equal('target' in none.steps[0], false);
 
     const game = open('ws://localhost/game?token=url-secret');
@@ -3585,3 +3585,250 @@ test('native frames from a hook of an older server get a seq and hide cut payloa
   assert.deepEqual(detail.frames.map((frame: any) => frame.data), [placeholder, 'ping']);
   assert.equal(frames[0]!.data, cut, 'the ring is not rewritten');
 }, false));
+
+test('a failed adb text input never puts the typed text in the error', { skip: process.platform === 'win32' && 'the fake adb is a shell script' }, async () => {
+  const real = { fetch: globalThis.fetch, path: process.env.PATH };
+  const dir = mkdtempSync(join(tmpdir(), 'fake-adb-'));
+  const fakeAdb = (body: string) => writeFileSync(join(dir, 'adb'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  globalThis.fetch = (async () => new Response(JSON.stringify([{ webSocketDebuggerUrl: 'ws://127.0.0.1:43086/abc' }]))) as typeof fetch;
+  process.env.PATH = dir;
+  const evaluate = async (_url: string, expression: string) => {
+    const action = /"action":"(\w+)"/.exec(expression)?.[1];
+    return action === 'getComponents' ? { components: [{ type: 'EditBox' }] } : action === 'findNode' ? { matches: [{ uuid: 'box', activeInHierarchy: true }] } : { x: 1, y: 2 };
+  };
+  const server = createServer(new NativeConnection('http://127.0.0.1:43086', 10_000, evaluate), { allowRuntimeMutation: true, native: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const text = "hunter2 o'secret";
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    // The fake also echoes its arguments on stderr, as a shell error would.
+    fakeAdb('case "$*" in *dumpsys*) echo CocosEditBoxActivity;; *"input text"*) echo "$*" >&2; exit 1;; esac\nexit 0');
+    const tool = await client.callTool({ name: 'cocos_type_text', arguments: { uuid: 'box', text } }) as any;
+    const flow = await client.callTool({ name: 'cocos_run_steps', arguments: { steps: [{ do: 'type', uuid: 'box', text }] } }) as any;
+    assert.equal(tool.structuredContent.message, 'adb shell failed: exit code 1; check adb devices, and set ANDROID_SERIAL when several are attached');
+    assert.equal(flow.structuredContent.steps[0].reason, `CDP_UNAVAILABLE: ${tool.structuredContent.message}`);
+    assert.doesNotMatch(JSON.stringify([tool, flow]), /hunter2|secret/);
+    // No adb at all: the reason is the error code, not the command line.
+    rmSync(join(dir, 'adb'));
+    const missing = await client.callTool({ name: 'cocos_type_text', arguments: { uuid: 'box', text } }) as any;
+    assert.match(missing.structuredContent.message, /^adb shell failed: ENOENT; /);
+    assert.doesNotMatch(JSON.stringify(missing), /hunter2|secret/);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+    globalThis.fetch = real.fetch;
+    process.env.PATH = real.path;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run_steps type and drag fail when nothing was typed or dragged', () => evidenceFlows({}, async ({ page, answers, call }) => {
+  page.mouse = { move: async () => {}, down: async () => {}, up: async () => {} };
+  page.keyboard = { insertText: async () => {}, press: async () => {} };
+  const drag = { do: 'drag', path: '/Scene/List', dx: 0, dy: -50 };
+  const type = { do: 'type', path: '/Scene/Name', text: 'abc' };
+  const stopped = async (step: unknown, reason: string) => {
+    const result = flowResult(await call([step, press()]));
+    assert.deepEqual([result.completed, result.failedAt, result.notRun, result.steps[0].ok, result.steps[0].reason], [false, 0, 1, false, reason]);
+    assert.equal(result.evidence.explanation.explained, 'explainClick');
+  };
+  // evidenceBridge answers nodeInputPoint with HIDDEN.
+  await stopped(drag, 'HIDDEN');
+  await stopped(type, 'HIDDEN');
+  answers['nodeInputPoint'] = { x: 1, y: 1 };
+  answers['selectEditBox'] = false;
+  await stopped(type, 'NOT_FOCUSED');
+  await stopped({ do: 'repeat', times: 2, steps: [type] }, 'repeat 1/2 step 0 (type): NOT_FOCUSED');
+  answers['selectEditBox'] = true;
+  const passed = (await call([type, drag])).structuredContent;
+  assert.deepEqual(passed.steps.map((step: any) => Object.keys(step).sort()), [['do', 'i', 'ms', 'ok', 'target'], ['do', 'i', 'ms', 'ok', 'target']]);
+  assert.equal(passed.completed, true);
+}));
+
+// A page whose scene appears after `readyAfter` ms; counts what reached it once the scene existed.
+function bootingPage(prefix = 'page.evaluate: Error: ') {
+  const game = { readyAt: Infinity, attempts: 0, actions: [] as string[], downs: 0, boot: (ms: number) => { game.readyAt = Date.now() + ms; game.attempts = 0; game.actions = []; game.downs = 0; } };
+  const page: any = {
+    url: () => 'http://localhost:3000',
+    mouse: { move: async () => {}, down: async () => { game.downs++; }, up: async () => {} },
+    screenshot: async () => Buffer.from('png'),
+    evaluate: async (_fn: unknown, request: any) => {
+      if (!request) return 0;
+      game.attempts++;
+      if (Date.now() < game.readyAt) throw new Error(`${prefix}Active Cocos scene not found (director has no scene yet)\n    at inspectCocos`);
+      game.actions.push(request.action);
+      if (request.action === 'findNode') return { matches: [{ uuid: 'n', activeInHierarchy: true }] };
+      if (request.action === 'nodeInputPoint') return { x: 1, y: 2 };
+      return { done: request.action };
+    },
+  };
+  return { game, page };
+}
+
+test('runBridge waits for the scene only as long as its timeout and sceneDeadline allow', async () => {
+  for (const prefix of ['page.evaluate: Error: ', 'page.evaluate: ', '']) {
+    const { game, page } = bootingPage(prefix);
+    game.boot(300);
+    assert.deepEqual(await runBridge(page, { action: 'runtimeInfo' }), { done: 'runtimeInfo' });
+    assert.ok(game.attempts > 1);
+    assert.deepEqual(game.actions, ['runtimeInfo']);
+  }
+  const { game, page } = bootingPage();
+  const fails = async (work: () => Promise<unknown>, limit: number) => {
+    game.boot(Infinity);
+    const started = Date.now();
+    await assert.rejects(work(), /Active Cocos scene not found/);
+    assert.ok(Date.now() - started < limit, `${Date.now() - started} ms`);
+  };
+  await fails(() => sceneDeadline.run(0, () => runBridge(page, { action: 'runtimeInfo' })), 100);
+  assert.equal(game.attempts, 1);
+  await fails(() => runBridge(page, { action: 'runtimeInfo' }, 100), 100);
+  await fails(() => runBridge(page, { action: 'runtimeInfo' }, 1_000), 1_100);
+  await fails(() => sceneDeadline.run(Date.now() + 700, () => runBridge(page, { action: 'runtimeInfo' })), 800);
+  // Only the missing scene is retried: anything else may have run already.
+  for (const message of ['page.evaluate: Error: Node not found', 'page.evaluate: Error: Handler threw: Active Cocos scene not found']) {
+    let calls = 0;
+    await assert.rejects(runBridge({ url: () => '', evaluate: async () => { calls++; throw new Error(message); } } as any, { action: 'pause' }));
+    assert.equal(calls, 1, message);
+  }
+});
+
+test('tools wait for a booting scene and act once, within each flow and wait budget', { timeout: 30_000 }, async () => {
+  const { game, page } = bootingPage();
+  const baselineDir = mkdtempSync(join(tmpdir(), 'cwi-scene-'));
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, baselineDir });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const started = Date.now();
+    const result = await client.callTool({ name, arguments: args }) as any;
+    return { ...result.structuredContent, ms: Date.now() - started };
+  };
+  const click = { steps: [{ do: 'click', uuid: 'n' }] };
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    game.boot(400);
+    assert.equal((await call('cocos_get_node', { uuid: 'n' })).done, 'getNode');
+    game.boot(400);
+    assert.equal((await call('cocos_run_steps', click)).completed, true);
+    assert.deepEqual([game.actions, game.downs], [['nodeInputPoint'], 1]);
+    game.boot(400);
+    assert.equal((await call('cocos_set_node_active', { uuid: 'n', active: false })).done, 'setNodeActive');
+    assert.deepEqual(game.actions, ['setNodeActive']);
+
+    game.boot(Infinity);
+    const never = await call('cocos_get_node', { uuid: 'n' });
+    assert.equal(never.code, 'SCENE_NOT_READY');
+    assert.ok(never.ms >= 4_000 && never.ms < 6_000, `${never.ms} ms`);
+
+    const flow = await call('cocos_run_steps', { ...click, totalTimeoutMs: 1_000, evidence: true });
+    assert.equal(flow.ms < 1_600, true, `${flow.ms} ms`);
+    const bounded: Array<[string, Record<string, unknown>]> = [
+      ['cocos_wait_for_property', { uuid: 'n', key: 'string', equals: 'x', timeoutMs: 200 }],
+      ['cocos_run_steps', { steps: [{ do: 'wait', uuid: 'n', until: 'exists', timeoutMs: 200 }] }],
+      ['cocos_run_steps', { steps: [{ do: 'wait_property', uuid: 'n', key: 'string', equals: 'x', timeoutMs: 200 }] }],
+      ['cocos_run_steps', { steps: [{ do: 'wait_for', mode: 'any', conditions: [{ on: 'node', uuid: 'n', until: 'exists' }, { on: 'property', uuid: 'n', key: 'string', equals: 'x' }], timeoutMs: 200 }] }],
+      ['cocos_run_steps', { steps: [{ do: 'wait_stable', timeoutMs: 200 }] }],
+      ['cocos_save_baseline', { name: 'boot', uuid: 'n', timeoutMs: 200 }],
+    ];
+    for (const [name, args] of bounded) {
+      const { ms } = await call(name, args);
+      assert.ok(ms < 800, `${JSON.stringify(args)} took ${ms} ms`);
+    }
+
+    // Interleaved calls keep their own budgets.
+    game.boot(1_500);
+    const [short, patient] = await Promise.all([call('cocos_run_steps', { ...click, totalTimeoutMs: 1_000 }), call('cocos_get_node', { uuid: 'n' })]);
+    assert.deepEqual([short.completed, patient.done], [false, 'getNode']);
+    assert.equal(game.downs, 0);
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+    rmSync(baselineDir, { recursive: true, force: true });
+  }
+});
+
+const never = () => new Promise<never>(() => {});
+
+async function hangingFlows(page: any, work: (run: (steps: unknown[], args?: Record<string, unknown>) => Promise<any>) => Promise<void>) {
+  const server = createServer({ page: async () => page, close: async () => {} } as any, { allowRuntimeMutation: true, allowBrowserData: true });
+  const client = new Client({ name: 'self-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    await work(async (steps, args = {}) => {
+      const started = Date.now();
+      const result = await client.callTool({ name: 'cocos_run_steps', arguments: { steps, ...args } }) as any;
+      return { ...(result.structuredContent ?? JSON.parse(result.content[0].text)), ms: Date.now() - started };
+    });
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+}
+const waitRequest = { do: 'wait_network', urlContains: '/api', timeoutMs: 200 };
+
+test('a request history that never answers, from the start, does not outlast the step', { timeout: 10_000 }, async () => {
+  const { page } = socketPage();
+  const blocked: any = Object.assign(new EventEmitter(), { url: page.url, mainFrame: page.mainFrame, requests: never, consoleMessages: async () => [], pageErrors: async () => [] });
+  await hangingFlows(blocked, async run => {
+    const result = await run([waitRequest]);
+    assert.equal(result.code, 'CDP_UNAVAILABLE');
+    assert.match(result.message, /No answer from the page within 1000 ms/);
+    assert.ok(result.ms < 3_000, `${result.ms} ms`);
+  });
+});
+
+test('a request history that stops answering mid-flow ends each wait at its timeout', { timeout: 20_000 }, async () => {
+  const { page } = socketPage();
+  let answered = Infinity;
+  page.requests = () => answered-- > 0 ? Promise.resolve([]) : never();
+  await hangingFlows(page, async run => {
+    const check = async (step: Record<string, unknown>, ok: number, reason: RegExp) => {
+      answered = ok;
+      const result = await run([step]);
+      assert.match(result.steps[0].reason, reason);
+      assert.ok(result.ms < 3_000, `${step['do']}: ${result.ms} ms`);
+    };
+    // The one answer is the flow baseline.
+    await check(waitRequest, 1, /^No request containing "\/api" completed within the timeout$/);
+    await check({ do: 'wait_for', mode: 'any', conditions: [{ on: 'network', urlContains: '/api' }], timeoutMs: 200 }, 1, /^Timed out waiting for any/);
+    await check({ do: 'wait_frame', timeoutMs: 200 }, 2, /^No WebSocket frame arrived within the timeout/);
+    page.evaluate = async () => ({ sceneUuid: 's', paused: false, loadingScene: '', animations: 0, tweens: 0, looping: 0, unrecognized: [] });
+    await check({ do: 'wait_stable', timeoutMs: 200 }, 1, /the request list did not answer/);
+    // The request list answers, the document lookup after it does not.
+    await check({ do: 'wait_stable', timeoutMs: 200 }, 2, /the request list did not answer/);
+  });
+});
+
+test('a console that never answers does not outlast the flow', { timeout: 20_000 }, async () => {
+  const { page } = socketPage();
+  page.consoleMessages = never;
+  await hangingFlows(page, async run => {
+    const start = await run([{ do: 'assert_no_errors' }], { totalTimeoutMs: 1_000 });
+    assert.match(start.message, /No answer from the page within 1000 ms/);
+    let answers = 1;
+    page.consoleMessages = () => answers-- > 0 ? Promise.resolve([]) : never();
+    const later = await run([{ do: 'assert_no_errors' }], { totalTimeoutMs: 1_000, evidence: false });
+    assert.match(later.steps[0].reason, /No answer from the page/);
+    assert.equal(later.consoleErrors, undefined);
+    assert.ok(later.ms < 8_000, `${later.ms} ms`);
+  });
+});
+
+test('tool descriptions point to the reload only where cocos_emulate_device exists', async () => {
+  const descriptions = async (options: Parameters<typeof createServer>[1]) => {
+    const server = createServer({ page: async () => ({}), close: async () => {} } as any, options);
+    const client = new Client({ name: 'self-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const { tools } = await client.listTools();
+    await Promise.allSettled([client.close(), server.close()]);
+    return Object.fromEntries(tools.map(tool => [tool.name, tool.description ?? '']));
+  };
+  const named = ['cocos_console_messages', 'cocos_network_requests', 'cocos_network_request'];
+  const full = await descriptions({ allowRuntimeMutation: true, allowBrowserData: true });
+  for (const name of [...named, 'cocos_run_steps']) assert.match(full[name]!, /cocos_emulate_device \{"reload": true\}/, name);
+  assert.match(full['cocos_emulate_device']!, /^Also the way to reload the page: \{"reload": true\}/);
+  for (const options of [{ allowBrowserData: true }, { allowRuntimeMutation: true, allowBrowserData: true, native: true }]) {
+    for (const [name, description] of Object.entries(await descriptions(options))) assert.doesNotMatch(description, /cocos_emulate_device \{/, name);
+  }
+});

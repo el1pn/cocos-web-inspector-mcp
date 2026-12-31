@@ -2,6 +2,23 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+### Added
+
+- Tools wait up to 5 s for the active scene, within their own timeout, before returning `SCENE_NOT_READY`, so calls made during boot or a scene switch no longer fail at once. Nothing is run twice.
+
+### Changed
+
+- The `sleep` step of `cocos_run_steps` accepts up to 30000 ms (was 2000), still cut at `totalTimeoutMs`.
+- Tool descriptions say that `cocos_emulate_device {"reload": true}` reloads the page, and the console and network descriptions point to it where it is registered.
+
+### Fixed
+
+- Security: on native builds, a failed `adb input text` put the typed text, which may be a password, into the error returned by `cocos_type_text` and the `type` step. Error messages for failed `adb` commands no longer include the command line or its output.
+- The `type` and `drag` steps of `cocos_run_steps` passed when nothing was typed or dragged. They now fail the step with the reason.
+- On web builds, `cocos_run_steps` no longer hangs past its timeouts when the browser stops answering a request history or console read.
+
 ## 2.9.0
 
 ### Added

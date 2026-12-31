@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { CDPSession, Page } from 'playwright-core';
 import { InspectorError } from './browser.js';
 
@@ -65,7 +66,28 @@ async function probePage(page: Page, timeoutMs: number): Promise<string> {
   return state ? `page main thread is responsive (${state}); the call itself is slow or throttled` : 'page main thread did not answer a trivial probe: it is blocked (paused in a debugger or stuck in a busy loop)';
 }
 
+/** Latest epoch ms a bridge call may still wait for the scene; a poller that owns its timeout sets 0. */
+export const sceneDeadline = new AsyncLocalStorage<number>();
+const SCENE_WAIT_MS = 5_000;
+const SCENE_POLL_MS = 200;
+// inspectCocos throws this before any action runs, so sending the same request again is safe.
+const SCENE_MISSING = /^(?:page\.evaluate: (?:Error: )?)?Active Cocos scene not found/;
+
 export async function runBridge(page: Page, request: BridgeRequest, timeoutMs = BRIDGE_TIMEOUT_MS): Promise<unknown> {
+  const started = Date.now();
+  const until = Math.min(started + Math.min(SCENE_WAIT_MS, timeoutMs), sceneDeadline.getStore() ?? Infinity);
+  for (;;) {
+    try {
+      return await callBridge(page, request, Math.max(timeoutMs - (Date.now() - started), 1));
+    } catch (error) {
+      // Stop one interval early: an attempt started at the very end would time out instead of naming the missing scene.
+      if (!(error instanceof Error && SCENE_MISSING.test(error.message)) || Date.now() + 2 * SCENE_POLL_MS >= until) throw error;
+      await new Promise(resolve => setTimeout(resolve, SCENE_POLL_MS));
+    }
+  }
+}
+
+async function callBridge(page: Page, request: BridgeRequest, timeoutMs: number): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const started = Date.now();
   const timeout = new Promise<never>((_, reject) => {
